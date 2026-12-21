@@ -1,0 +1,242 @@
+package tui
+
+import (
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+// submitOverlayInput resolves text-input dialogs. Validation failures keep the
+// dialog open and place the reason directly under the field.
+func (a *App) submitOverlayInput(o *overlay, value string) tea.Cmd {
+	switch o.id {
+	case "import":
+		value = strings.TrimSpace(value)
+		if value == "" {
+			o.errorText = "请输入书源文件路径或 URL"
+			return nil
+		}
+		a.closeOverlay()
+		a.setNotice("", "正在读取书源: "+value)
+		return importCmd(value)
+	case "cookie":
+		if strings.TrimSpace(value) == "" {
+			o.errorText = "Cookie 不能为空"
+			return nil
+		}
+		if err := a.saveSourceCookie(o.payload, value); err != nil {
+			o.errorText = err.Error()
+			return nil
+		}
+		a.closeOverlay()
+		a.setNotice("ok", "Cookie 已保存；之后的搜索和新任务会使用它")
+	case "range":
+		if err := a.submitRange(value); err != nil {
+			o.errorText = err.Error()
+			return nil
+		}
+		a.closeOverlay()
+	case "jump":
+		if err := a.submitJump(value); err != nil {
+			o.errorText = err.Error()
+			return nil
+		}
+		a.closeOverlay()
+	case "setting:outputDir", "setting:proxy":
+		a.settings.applyText(o.id, value)
+		a.settings.markDirty()
+		a.closeOverlay()
+	default:
+		a.closeOverlay()
+	}
+	return nil
+}
+
+func (a *App) resolveConfirm(o *overlay) tea.Cmd {
+	switch o.id {
+	case "quit":
+		a.closeOverlay()
+		return tea.Quit
+	case "deleteSource":
+		a.closeOverlay()
+		if err := a.deleteManualSource(o.payload); err != nil {
+			a.setNotice("err", "删除书源失败: "+err.Error())
+		}
+	case "deleteTask":
+		a.closeOverlay()
+		err := a.manager.DeleteTask(o.taskID)
+		a.refreshTasks()
+		if err != nil {
+			if strings.Contains(err.Error(), "任务记录已删除") {
+				a.setNotice("warn", "任务记录已移除，但清理缓存失败: "+err.Error())
+			} else {
+				a.setNotice("err", "移除任务记录失败: "+err.Error())
+			}
+		} else {
+			a.setNotice("ok", "已移除任务记录和章节缓存；已导出的文件没有被删除")
+		}
+	case "enableSearch":
+		a.closeOverlay()
+		if err := a.setSourceEnabled(o.payload, true); err != nil {
+			a.setNotice("err", "启用书源失败: "+err.Error())
+			return nil
+		}
+		a.enterScopedSearch(o.payload)
+	case "resetSettings":
+		a.closeOverlay()
+		a.settings.resetDraft(a.paths)
+		a.setNotice("", "设置草稿已恢复为默认值；按 s 保存后才会生效")
+	default:
+		a.closeOverlay()
+	}
+	return nil
+}
+
+func (a *App) chooseOverlay(o *overlay, index int) tea.Cmd {
+	if index < 0 || index >= len(o.choices) {
+		return nil
+	}
+	switch o.id {
+	case "scope":
+		if index >= len(o.values) {
+			a.closeOverlay()
+			return nil
+		}
+		value := o.values[index]
+		a.closeOverlay()
+		return a.applyScope(value)
+	case "settingsDirty":
+		a.closeOverlay()
+		switch index {
+		case 0:
+			if err := a.settings.save(a); err != nil {
+				a.setNotice("err", "设置校验失败，请继续编辑: "+err.Error())
+				a.section = secSettings
+				return nil
+			}
+			if o.pendingQuit {
+				return a.requestQuit()
+			}
+			a.switchSection(a.settings.cameFrom)
+		case 1:
+			a.settings.discard()
+			if o.pendingQuit {
+				return a.requestQuit()
+			}
+			a.switchSection(a.settings.cameFrom)
+		case 2:
+			a.section = secSettings
+		}
+	default:
+		a.closeOverlay()
+	}
+	return nil
+}
+
+func (a *App) cancelChoiceOverlay(o *overlay) tea.Cmd {
+	a.closeOverlay()
+	return nil
+}
+
+func (a *App) openSettingsDirtyOverlay(pendingQuit bool) {
+	choices := []string{"保存并返回", "放弃修改并返回", "继续编辑"}
+	if pendingQuit {
+		choices = []string{"保存修改并退出", "放弃修改并退出", "继续编辑"}
+	}
+	lines := []string{"设置页有尚未保存的修改。"}
+	if err := a.settings.validate(); err != nil {
+		lines = append(lines, "当前草稿未通过校验："+err.Error())
+	}
+	a.openChoiceOverlay("settingsDirty", "有未保存的设置", lines, choices, nil, 0, pendingQuit)
+}
+
+func (a *App) openHelpOverlay() {
+	a.openDetailOverlay("help", "按键帮助", helpLines(a.section))
+}
+
+func helpLines(section sectionID) []string {
+	lines := []string{
+		"全局",
+		"  1-4        切换：1 找书 / 2 下载 / 3 书源 / 4 设置",
+		"  ?          打开本帮助（找书关键词输入框聚焦时，1-4、?、q 会作为文字输入，先按 Tab 或 Esc 离开输入框）",
+		"  q          退出；有运行中任务或未保存设置时先确认",
+		"  Ctrl+C     立即退出；任务进度会保存为暂停",
+		"  Esc        关闭弹层 > 取消当前操作 > 离开输入框 > 从书籍页返回",
+		"",
+	}
+	switch section {
+	case secFind:
+		lines = append(lines,
+			"找书",
+			"  Enter      输入框聚焦：搜索；结果列表聚焦：打开选中的书",
+			"  Tab       切换输入框与结果列表；结果列表按 / 回到输入框",
+			"  ↓          输入框聚焦且有结果时可进入结果列表",
+			"  Ctrl+F     选择搜索范围（全部已启用或单个书源）",
+			"  v          查看每个来源的搜索状态和完整错误",
+			"  Esc        搜索中先停止等待；否则让输入框失焦",
+			"",
+			"书籍与目录（在结果上按 Enter 进入）",
+			"  ↑↓ PgUp PgDn Home End   移动",
+			"  Space      勾选/取消当前章节；卷标题不能下载",
+			"  a / n      全选可下载章节 / 清空选择",
+			"  r          输入序号区间（如 1-50,80-），替换当前选择",
+			"  g          输入序号或标题片段跳转，不筛选列表",
+			"  Enter / d  打开下载确认面板（检查章节数、格式、图片和输出目录）",
+			"  Ctrl+R     重新加载目录，保留仍存在的已选章节",
+			"  Esc        返回搜索结果，保留搜索词、范围和光标",
+		)
+	case secDownloads:
+		lines = append(lines,
+			"下载",
+			"  ↑↓         选择任务；任务换区时仍跟随同一个任务",
+			"  p          暂停运行中/排队中的任务（可继续）",
+			"  x          取消运行中/排队中的任务（可继续）",
+			"  r          继续已暂停/已取消的任务；失败任务重试失败章节或重新导出",
+			"  Enter      查看完整错误、失败章节、导出警告和输出路径",
+			"  o          打开输出文件所在文件夹",
+			"  d          移除已完成/失败/已取消的任务记录（会确认；不删除已导出文件）",
+		)
+	case secSources:
+		lines = append(lines,
+			"书源",
+			"  Enter      用选中的书源搜索；已禁用时会先询问是否启用",
+			"  Space      启用/禁用（重扫和重启后保留）",
+			"  c          设置 Cookie   i 导入文件或 URL   r 重扫 source 目录",
+			"  v          查看全部书源问题（冲突、损坏文件、不支持的条目）",
+			"  o          打开 source 目录",
+			"  x          删除手动导入的书源（会确认）；目录书源请直接管理文件",
+		)
+	case secSettings:
+		lines = append(lines,
+			"设置",
+			"  ↑↓         选择字段",
+			"  Enter      编辑文本字段；切换开关",
+			"  ←→ / + -   调整数值字段",
+			"  s          校验并保存；失败时错误显示在对应字段",
+			"  R          将草稿恢复为默认设置（需确认，保存后才生效）",
+			"  o          打开书源目录",
+			"  Esc        有修改时询问保存/放弃；无修改时返回上一个页面",
+		)
+	}
+	return lines
+}
+
+// beginScoped is used when the user starts a search from a source page. It
+// clears the previous result set so the scope and displayed results always
+// agree.
+func (f *findModel) beginScoped(a *App, sourceURL string) {
+	if f.currentBookKey != "" {
+		f.currentBookKey = ""
+	}
+	a.resetSearchResults()
+	f.scope = scope{SourceURL: sourceURL}
+	if a.catalog != nil {
+		if entry, ok := a.catalog.Find(sourceURL); ok {
+			f.scope.SourceName = entry.Source.BookSourceName
+		}
+	}
+	f.input.SetValue("")
+	f.input.CursorEnd()
+	f.focus = findFocusInput
+	f.input.Focus()
+}

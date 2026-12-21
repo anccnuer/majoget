@@ -1,0 +1,390 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"legado-tui/internal/catalog"
+	"legado-tui/internal/config"
+	"legado-tui/internal/jobs"
+	"legado-tui/internal/store"
+)
+
+type sectionID int
+
+const (
+	secFind sectionID = iota
+	secDownloads
+	secSources
+	secSettings
+)
+
+type notice struct {
+	kind string
+	text string
+}
+
+type tickMsg time.Time
+
+// App is the root Bubble Tea model: four stable sections, one overlay at a
+// time, and page state that survives switching sections.
+type App struct {
+	st            *store.Store
+	manager       *jobs.Manager
+	paths         config.Paths
+	sourceDir     string
+	openPath      func(string) error
+	savedSettings config.Settings
+
+	width  int
+	height int
+
+	section     sectionID
+	prevSection sectionID
+
+	catalog *catalog.Catalog
+	tasks   []store.Task
+	overlay *overlay
+	notice  notice
+
+	find      findModel
+	downloads downloadsModel
+	sources   sourcesModel
+	settings  settingsModel
+}
+
+func New(st *store.Store, manager *jobs.Manager, paths config.Paths, settings config.Settings, sourceDir string, opener func(string) error) (*App, error) {
+	if opener == nil {
+		opener = func(string) error { return fmt.Errorf("当前环境不支持打开文件夹") }
+	}
+	a := &App{
+		st: st, manager: manager, paths: paths, sourceDir: sourceDir, openPath: opener,
+		savedSettings: settings, section: secFind, prevSection: secFind,
+		width: 100, height: 30,
+	}
+	a.find.init()
+	a.downloads.init()
+	a.sources.init()
+	a.settings.init(settings)
+	if err := a.reloadCatalog(); err != nil {
+		return nil, err
+	}
+	a.syncFindFocus()
+	a.refreshTasks()
+	return a, nil
+}
+
+func (a *App) Init() tea.Cmd {
+	return tickCmd()
+}
+
+func tickCmd() tea.Cmd {
+	return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func (a *App) reloadCatalog() error {
+	cat, err := catalog.Load(a.st, a.sourceDir)
+	if err != nil {
+		return err
+	}
+	a.catalog = cat
+	a.sources.sync(cat)
+	return nil
+}
+
+func (a *App) refreshTasks() {
+	tasks, err := a.st.ListTasks()
+	if err != nil {
+		a.setNotice("err", "读取任务列表失败: "+err.Error())
+		return
+	}
+	a.tasks = tasks
+	a.downloads.sync(tasks)
+}
+
+func (a *App) setNotice(kind, text string) {
+	a.notice = notice{kind: kind, text: text}
+}
+
+func (a *App) activeTaskCount() int {
+	count := 0
+	for _, task := range a.tasks {
+		if task.Status == store.TaskQueued || task.Status == store.TaskRunning {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) failedTaskCount() int {
+	count := 0
+	for _, task := range a.tasks {
+		if task.Status == store.TaskFailed {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) maxWidth() int {
+	if a.width <= 0 {
+		return 100
+	}
+	return a.width
+}
+
+func (a *App) bodyHeight() int {
+	h := a.height
+	if h <= 0 {
+		h = 30
+	}
+	body := h - 3
+	if body < 1 {
+		body = 1
+	}
+	return body
+}
+
+func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		a.width, a.height = msg.Width, msg.Height
+		a.find.onResize(a.width)
+		return a, nil
+	case tickMsg:
+		a.refreshTasks()
+		return a, tickCmd()
+	case searchDoneMsg:
+		return a, a.onSearchDone(msg)
+	case tocLoadedMsg:
+		return a, a.onTOCLoaded(msg)
+	case importDoneMsg:
+		return a, a.onImportDone(msg)
+	case tea.KeyMsg:
+		return a.handleKey(msg)
+	}
+	return a, nil
+}
+
+func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		return a, tea.Quit
+	}
+	if a.overlay != nil {
+		cmd := a.updateOverlay(msg)
+		return a, cmd
+	}
+	a.syncFindFocus()
+	if !a.textInputFocused() {
+		switch msg.String() {
+		case "1":
+			a.switchSection(secFind)
+			return a, nil
+		case "2":
+			a.switchSection(secDownloads)
+			return a, nil
+		case "3":
+			a.switchSection(secSources)
+			return a, nil
+		case "4":
+			a.switchSection(secSettings)
+			return a, nil
+		case "?":
+			a.openHelpOverlay()
+			return a, nil
+		case "q":
+			return a, a.requestQuit()
+		}
+	}
+	switch a.section {
+	case secFind:
+		return a, a.updateFind(msg)
+	case secDownloads:
+		return a, a.updateDownloads(msg)
+	case secSources:
+		return a, a.updateSources(msg)
+	case secSettings:
+		return a, a.updateSettings(msg)
+	}
+	return a, nil
+}
+
+// syncFindFocus prevents typing into a hidden search bar when there are no
+// usable sources and the onboarding card is shown instead.
+func (a *App) syncFindFocus() {
+	if a.section == secFind && a.find.currentBookKey == "" && a.find.focus == findFocusInput && a.find.searchableCount(a) == 0 {
+		a.find.focus = findFocusList
+		a.find.input.Blur()
+	}
+}
+
+// textInputFocused reports whether printable global shortcuts must be treated
+// as text. Inputs inside overlays are handled before this check.
+func (a *App) textInputFocused() bool {
+	return a.section == secFind && a.find.currentBookKey == "" && a.find.focus == findFocusInput
+}
+
+func (a *App) switchSection(target sectionID) {
+	if target == a.section {
+		if target == secFind && a.find.currentBookKey != "" {
+			a.leaveBook()
+		}
+		return
+	}
+	from := a.section
+	if target == secSettings {
+		a.settings.enter(a.savedSettings, from, a.paths)
+	}
+	if target == secDownloads {
+		a.refreshTasks()
+	}
+	a.section = target
+	if target == secFind {
+		a.syncFindFocus()
+	}
+	if target != secSettings {
+		a.prevSection = target
+	}
+}
+
+func (a *App) requestQuit() tea.Cmd {
+	if a.settings.dirty {
+		a.openChoiceOverlay("settingsDirty", "有未保存的设置",
+			[]string{"退出前如何处理设置修改？"},
+			[]string{"保存修改并退出", "放弃修改并退出", "继续编辑"}, nil, 0, true)
+		return nil
+	}
+	active := a.activeTaskCount()
+	if active > 0 {
+		failed := a.failedTaskCount()
+		lines := []string{
+			fmt.Sprintf("有 %d 个运行或排队中的任务。", active),
+			"退出会暂停当前任务并保留已完成的章节缓存，下次启动后可在“下载”页继续。",
+		}
+		if failed > 0 {
+			lines = append(lines, fmt.Sprintf("另有 %d 个失败任务，记录会被保留。", failed))
+		}
+		lines = append(lines, "如果进程被强制结束，下次启动时也会把中断的任务恢复为暂停。")
+		a.openConfirmOverlay("quit", "确认退出", lines, "", 0, false)
+		return nil
+	}
+	return tea.Quit
+}
+
+func (a *App) headerLine(width int) string {
+	find := "1 找书"
+	if a.find.running {
+		find += "…"
+	}
+	downloads := "2 下载"
+	if active := a.activeTaskCount(); active > 0 {
+		downloads += fmt.Sprintf(" (%d)", active)
+	}
+	if a.failedTaskCount() > 0 {
+		downloads += "!"
+	}
+	items := []struct {
+		sec   sectionID
+		label string
+	}{
+		{secFind, find}, {secDownloads, downloads}, {secSources, "3 书源"}, {secSettings, "4 设置"},
+	}
+	styleFor := func(sec sectionID) lipgloss.Style {
+		if sec == a.section {
+			return styleNavActive
+		}
+		return styleNav
+	}
+	fullParts := []string{styleTitle.Render("Legado 下载器")}
+	for _, item := range items {
+		fullParts = append(fullParts, styleFor(item.sec).Render(" "+item.label+" "))
+	}
+	full := strings.Join(fullParts, " ")
+	if displayWidth(full) <= width {
+		return full
+	}
+	// Drop the title and extra spacing when the window is narrow so all four
+	// destinations and their badges stay visible.
+	compactParts := make([]string, 0, len(items))
+	for _, item := range items {
+		compactParts = append(compactParts, styleFor(item.sec).Render(item.label))
+	}
+	return strings.Join(compactParts, " ")
+}
+
+func (a *App) statusLine(width int) string {
+	if a.overlay != nil {
+		return ""
+	}
+	if a.notice.text == "" {
+		return ""
+	}
+	style := styleDim
+	prefix := "· "
+	switch a.notice.kind {
+	case "ok":
+		style = styleOK
+		prefix = "✓ "
+	case "warn":
+		style = styleWarn
+		prefix = "! "
+	case "err":
+		style = styleErr
+		prefix = "✗ "
+	}
+	return style.Render(truncate(prefix+a.notice.text, width-1))
+}
+
+func (a *App) footerLine(width int) string {
+	if a.overlay != nil {
+		return styleFooter.Render(fitHints(width, a.overlayHints(width), ""))
+	}
+	var full, compact string
+	switch a.section {
+	case secFind:
+		full, compact = a.find.hints(a)
+	case secDownloads:
+		full, compact = a.downloads.hints(a)
+	case secSources:
+		full, compact = a.sources.hints(a)
+	case secSettings:
+		full, compact = a.settings.hints(a)
+	}
+	return styleFooter.Render(fitHints(width, full, compact))
+}
+
+func (a *App) View() string {
+	width := a.maxWidth()
+	if a.width > 0 && (a.width < minTerminalWidth || a.height < minTerminalHeight) {
+		return strings.Join([]string{
+			"终端窗口过小",
+			fmt.Sprintf("当前 %d×%d，至少需要 %d×%d。请放大窗口，所有任务和输入都已保留。", a.width, a.height, minTerminalWidth, minTerminalHeight),
+		}, "\n")
+	}
+	bodyHeight := a.bodyHeight()
+	var body []string
+	if a.overlay != nil {
+		body = a.viewOverlay()
+	} else {
+		switch a.section {
+		case secFind:
+			body = a.find.view(a, width-1, bodyHeight)
+		case secDownloads:
+			body = a.downloads.view(a, width-1, bodyHeight)
+		case secSources:
+			body = a.sources.view(a, width-1, bodyHeight)
+		case secSettings:
+			body = a.settings.view(a, width-1, bodyHeight)
+		}
+	}
+	lines := make([]string, 0, bodyHeight+3)
+	lines = append(lines, truncate(a.headerLine(width-1), width-1))
+	lines = append(lines, clipLines(body, width-1, bodyHeight)...)
+	lines = append(lines, truncate(a.statusLine(width), width-1))
+	lines = append(lines, a.footerLine(width))
+	return strings.Join(lines, "\n")
+}

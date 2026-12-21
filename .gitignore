@@ -1,0 +1,11 @@
+# Build artifacts
+/legado-tui.exe
+/legado-cli.exe
+/dist/
+/downloads/
+
+# Local runtime data
+*.db
+*.db-shm
+*.db-wal
+.legado-tmp-*
