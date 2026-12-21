@@ -1,4 +1,6 @@
-# legado-tui
+# majoget
+
+> 仓库名是 majoget，可执行文件还叫 `legado-tui.exe` 和 `legado-cli.exe`，下面的命令都照旧。
 
 终端里的书源播放器。把 Legado（阅读 App）的 JSON 书源喂给它，它就去搜索、扒目录、抓正文，最后打包成 TXT，或者带封面插图的 EPUB 3。
 
