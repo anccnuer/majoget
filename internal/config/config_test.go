@@ -41,3 +41,76 @@ func TestDefaultsAndOlderConfigFormats(t *testing.T) {
 		t.Fatalf("normalized formats = TXT:%v EPUB:%v", reloaded.DefaultTXT, reloaded.DefaultEPUB)
 	}
 }
+
+func TestDefaultOutputDirIsBesideExecutable(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
+	want := filepath.Join(filepath.Dir(executable), "download")
+
+	dir, err := DefaultOutputDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != want {
+		t.Fatalf("DefaultOutputDir = %q, want %q", dir, want)
+	}
+
+	paths, err := DefaultPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paths.DefaultOutputDir != want {
+		t.Fatalf("DefaultPaths().DefaultOutputDir = %q, want %q", paths.DefaultOutputDir, want)
+	}
+	if got := Defaults(paths).OutputDir; got != want {
+		t.Fatalf("Defaults().OutputDir = %q, want %q", got, want)
+	}
+}
+
+func TestLegacyOutputDirUpgradeAndCustomPreserved(t *testing.T) {
+	// Isolate the legacy defaults so the host machine's real home never leaks in.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	legacyHome := t.TempDir()
+	t.Setenv("LEGADO_TUI_HOME", legacyHome)
+
+	configFile := filepath.Join(t.TempDir(), "config.json")
+	newOut := filepath.Join(t.TempDir(), "download")
+	paths := Paths{ConfigFile: configFile, DefaultOutputDir: newOut}
+
+	for _, legacy := range []string{
+		filepath.Join(home, "Downloads", "legado-tui"),
+		filepath.Join(legacyHome, "downloads"),
+	} {
+		data, _ := json.Marshal(map[string]any{"outputDir": legacy})
+		if err := os.WriteFile(configFile, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.OutputDir != newOut {
+			t.Fatalf("legacy %q not upgraded: got %q", legacy, loaded.OutputDir)
+		}
+	}
+
+	custom := filepath.Join(t.TempDir(), "my-books")
+	data, _ := json.Marshal(map[string]any{"outputDir": custom})
+	if err := os.WriteFile(configFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.OutputDir != custom {
+		t.Fatalf("custom output dir overwritten: got %q, want %q", loaded.OutputDir, custom)
+	}
+}

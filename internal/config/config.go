@@ -3,8 +3,10 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -28,7 +30,70 @@ type Settings struct {
 	DefaultEPUB       bool   `json:"defaultEpub"`
 }
 
+// DefaultOutputDir is the export directory used when the user has not chosen
+// one: a "download" folder beside the executable. Like the source directory it
+// never depends on the process working directory.
+func DefaultOutputDir() (string, error) {
+	dir, err := executableDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "download"), nil
+}
+
+func executableDir() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("无法定位程序自身: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
+	absolute, err := filepath.Abs(executable)
+	if err != nil {
+		return "", fmt.Errorf("无法解析程序路径: %w", err)
+	}
+	return filepath.Dir(absolute), nil
+}
+
+// legacyOutputDirs lists the export directories earlier versions used as
+// defaults. A stored setting that still points at one of them was never
+// customised, so it is upgraded to the directory beside the executable.
+func legacyOutputDirs() []string {
+	dirs := make([]string, 0, 2)
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		dirs = append(dirs, filepath.Join(home, "Downloads", "legado-tui"))
+	}
+	if home := strings.TrimSpace(os.Getenv("LEGADO_TUI_HOME")); home != "" {
+		if absolute, err := filepath.Abs(home); err == nil {
+			dirs = append(dirs, filepath.Join(absolute, "downloads"))
+		}
+	}
+	return dirs
+}
+
+func isLegacyOutputDir(dir string) bool {
+	dir = filepath.Clean(strings.TrimSpace(dir))
+	for _, legacy := range legacyOutputDirs() {
+		if samePath(dir, filepath.Clean(legacy)) {
+			return true
+		}
+	}
+	return false
+}
+
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 func DefaultPaths() (Paths, error) {
+	outputDir, err := DefaultOutputDir()
+	if err != nil {
+		return Paths{}, err
+	}
 	if home := strings.TrimSpace(os.Getenv("LEGADO_TUI_HOME")); home != "" {
 		absolute, err := filepath.Abs(home)
 		if err != nil {
@@ -38,7 +103,7 @@ func DefaultPaths() (Paths, error) {
 			ConfigFile:       filepath.Join(absolute, "config.json"),
 			DBFile:           filepath.Join(absolute, "state.db"),
 			CacheDir:         filepath.Join(absolute, "cache"),
-			DefaultOutputDir: filepath.Join(absolute, "downloads"),
+			DefaultOutputDir: outputDir,
 		}, nil
 	}
 	configDir, err := os.UserConfigDir()
@@ -49,16 +114,12 @@ func DefaultPaths() (Paths, error) {
 	if err != nil || cacheDir == "" {
 		cacheDir = configDir
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = configDir
-	}
 	appConfig := filepath.Join(configDir, "legado-tui")
 	return Paths{
 		ConfigFile:       filepath.Join(appConfig, "config.json"),
 		DBFile:           filepath.Join(appConfig, "state.db"),
 		CacheDir:         filepath.Join(cacheDir, "legado-tui", "cache"),
-		DefaultOutputDir: filepath.Join(home, "Downloads", "legado-tui"),
+		DefaultOutputDir: outputDir,
 	}, nil
 }
 
@@ -92,7 +153,7 @@ func Load(paths Paths) (Settings, error) {
 }
 
 func normalize(settings Settings, paths Paths) Settings {
-	if settings.OutputDir == "" {
+	if settings.OutputDir == "" || isLegacyOutputDir(settings.OutputDir) {
 		settings.OutputDir = paths.DefaultOutputDir
 	}
 	if settings.SourceConcurrency < 1 {

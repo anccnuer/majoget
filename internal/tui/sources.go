@@ -386,6 +386,11 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 			"",
 			"  书源目录: "+a.sourceDir,
 		)
+		lines = append(lines, "", a.renderBar([]barButton{
+			{label: "导入书源", hint: "i", action: "i", primary: true},
+			{label: "重扫目录", hint: "r", action: "r"},
+			{label: "打开目录", hint: "o", action: "o"},
+		}, len(lines)+1, width))
 		return clipLines(lines, width, bodyHeight)
 	}
 	idx, ok := a.selectedSource()
@@ -449,6 +454,36 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		}
 		return out
 	}
+	// The clickable action bar is always the last body row.
+	bar := func(row int) string {
+		entry := a.catalog.Entries[idx]
+		var buttons []barButton
+		if entry.Capability.Level != source.SupportUnsupported {
+			if entry.Enabled {
+				buttons = append(buttons, barButton{label: "搜索", hint: "Enter", action: "enter", primary: true})
+			} else {
+				buttons = append(buttons, barButton{label: "启用并搜索", hint: "Enter", action: "enter", primary: true})
+			}
+		}
+		if entry.Enabled {
+			buttons = append(buttons, barButton{label: "禁用", hint: "Space", action: "space"})
+		} else {
+			buttons = append(buttons, barButton{label: "启用", hint: "Space", action: "space"})
+		}
+		buttons = append(buttons, barButton{label: "Cookie", hint: "c", action: "c"})
+		if entry.Manual {
+			buttons = append(buttons, barButton{label: "删除", hint: "x", action: "x"})
+		}
+		buttons = append(buttons,
+			barButton{label: "导入", hint: "i", action: "i"},
+			barButton{label: "重扫", hint: "r", action: "r"},
+			barButton{label: "目录", hint: "o", action: "o"},
+		)
+		if len(a.catalog.Issues) > 0 {
+			buttons = append(buttons, barButton{label: "问题", hint: "v", action: "v"})
+		}
+		return a.renderBar(buttons, row, width)
+	}
 	// Wide terminals show the source list and the selected source's details
 	// side by side; narrower layouts stack details below the list.
 	if width >= 109 {
@@ -460,7 +495,7 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		if leftWidth < 20 {
 			leftWidth = 20
 		}
-		rowsHeight := bodyHeight - len(lines)
+		rowsHeight := bodyHeight - len(lines) - 1 // reserve the action bar
 		if rowsHeight < 1 {
 			rowsHeight = 1
 		}
@@ -473,22 +508,28 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 			leftLines = append(leftLines, "")
 		}
 		rightLines := wrappedDetail(rightWidth)
+		base := len(lines)
 		for i := 0; i < rowsHeight; i++ {
+			if i < end-start {
+				a.markHit(0, base+i, leftWidth, hitTarget{kind: hitSource, key: a.catalog.Entries[start+i].Source.BookSourceURL})
+			}
 			rightPart := strings.Repeat(" ", rightWidth)
 			if i < len(rightLines) {
 				rightPart = padRight(rightLines[i], rightWidth)
 			}
 			lines = append(lines, padRight(leftLines[i], leftWidth)+" │ "+rightPart)
 		}
+		lines = append(lines, bar(len(lines)))
 		return clipLines(lines, width, bodyHeight)
 	}
 	detailLines := wrappedDetail(width)
-	listHeight := bodyHeight - len(lines) - 1 - len(detailLines)
+	listHeight := bodyHeight - len(lines) - 1 - len(detailLines) - 2 // blank, detail, bar
 	if listHeight < 1 {
 		listHeight = 1
 	}
 	start, end := window(len(a.catalog.Entries), idx, listHeight)
 	for i := start; i < end; i++ {
+		a.markHit(0, len(lines), width, hitTarget{kind: hitSource, key: a.catalog.Entries[i].Source.BookSourceURL})
 		lines = append(lines, rowFor(i, width, i == idx))
 	}
 	for len(lines) < 2+listHeight {
@@ -496,6 +537,7 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 	}
 	lines = append(lines, "")
 	lines = append(lines, detailLines...)
+	lines = append(lines, bar(len(lines)))
 	return clipLines(lines, width, bodyHeight)
 }
 

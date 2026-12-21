@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +51,54 @@ type searchGroup struct {
 	Duration   time.Duration
 }
 
+// bookMatch is one source's copy of a book. Duration is that source's total
+// search time, which is the only speed signal available before downloading.
+type bookMatch struct {
+	SourceURL  string
+	SourceName string
+	Book       engine.Book
+	Duration   time.Duration
+	// Rank is the 0-based position of this copy in its source's result list.
+	Rank int
+}
+
+// bookEntry merges every source that returned the same title + author. The
+// list the user reads is made of these, so one book never appears twice.
+type bookEntry struct {
+	Key     string
+	Title   string
+	Author  string
+	Matches []bookMatch
+}
+
+// fastest returns the match from the source that answered fastest. Ties keep
+// the earlier source, so the choice is deterministic.
+func (e bookEntry) fastest() bookMatch {
+	best := e.Matches[0]
+	for _, match := range e.Matches[1:] {
+		if match.Duration > 0 && (best.Duration <= 0 || match.Duration < best.Duration) {
+			best = match
+		}
+	}
+	return best
+}
+
+func (e bookEntry) matchFor(sourceURL string) (bookMatch, bool) {
+	for _, match := range e.Matches {
+		if match.SourceURL == sourceURL {
+			return match, true
+		}
+	}
+	return bookMatch{}, false
+}
+
+// bookIdentity is the merge key: same title and same author mean one book.
+// Case and surrounding spaces are ignored so that sources that decorate the
+// author differently still merge.
+func bookIdentity(name, author string) string {
+	return strings.ToLower(strings.TrimSpace(name)) + "\x00" + strings.ToLower(strings.TrimSpace(author))
+}
+
 type searchDoneMsg struct {
 	gen       int
 	sourceURL string
@@ -89,12 +138,22 @@ type bookDraft struct {
 	Refreshing bool
 	Err        string
 	Sheet      *downloadSheet
+	// SwitchFrom holds the previous source URL while a source switch is being
+	// loaded, so the chapter selection can be matched by title afterwards.
+	SwitchFrom string
 }
 
 type findModel struct {
 	focus findFocus
 	input textinput.Model
 	scope scope
+
+	// exact keeps only books whose title or author equals the keyword.
+	// It is applied to results already fetched, so toggling it never triggers
+	// another network request.
+	exact bool
+	// expanded opens the whole deduplicated list beyond the preview cap.
+	expanded bool
 
 	gen          int
 	running      bool
@@ -103,9 +162,15 @@ type findModel struct {
 	ch           chan searchDoneMsg
 	autoFocus    bool
 	queryAtStart string
-	groups       []searchGroup
-	selectedKey  string
-	lastErr      string
+	// activeQuery is the keyword the current groups were fetched with; the
+	// exact filter compares against it rather than against half-typed text.
+	activeQuery string
+	// groups holds one entry per source (search state and raw results).
+	groups []searchGroup
+	// books is the deduplicated list derived from groups.
+	books       []bookEntry
+	selectedKey string
+	lastErr     string
 
 	currentBookKey string
 	drafts         map[string]*bookDraft
@@ -114,15 +179,141 @@ type findModel struct {
 }
 
 type findRow struct {
-	groupIndex int
-	bookIndex  int
-	isBook     bool
-	key        string
-	text       string
+	// bookIndex indexes the visible (filtered) book list.
+	bookIndex int
+	isBook    bool
+	// isMore is the "N more books" row at the end of the capped list.
+	isMore bool
+	hidden int
+	key    string
+	text   string
 }
 
-func findBookKey(sourceURL, bookURL string) string {
-	return sourceURL + "\x00" + bookURL
+// bookPreviewLimit caps how many books are listed at once. A source returning
+// hundreds of results therefore cannot flood the page; the folded row expands
+// the whole list by key or by click.
+const bookPreviewLimit = 30
+
+// matchesExact reports whether a book is an exact match for the keyword. A
+// book counts when its title or its author equals the keyword exactly
+// (case-insensitive, surrounding spaces ignored).
+func matchesExact(title, author, keyword string) bool {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(title), keyword) ||
+		strings.EqualFold(strings.TrimSpace(author), keyword)
+}
+
+// exactKeyword is the term the current results were produced with.
+func (f *findModel) exactKeyword() string {
+	if strings.TrimSpace(f.activeQuery) != "" {
+		return strings.TrimSpace(f.activeQuery)
+	}
+	return strings.TrimSpace(f.input.Value())
+}
+
+// rebuildBooks merges the per-source results into one entry per title+author.
+// Sources keep their fixed order and each source keeps its result order, so the
+// merged list is deterministic no matter which source answers first.
+func (f *findModel) rebuildBooks() {
+	f.books = make([]bookEntry, 0, len(f.books))
+	index := make(map[string]int)
+	for gi := range f.groups {
+		group := &f.groups[gi]
+		if group.State == groupRunning || group.State == groupFailed {
+			continue
+		}
+		for rank, book := range group.Books {
+			if strings.TrimSpace(book.Name) == "" {
+				continue
+			}
+			match := bookMatch{
+				SourceURL: group.SourceURL, SourceName: group.SourceName,
+				Book: book, Duration: group.Duration, Rank: rank,
+			}
+			key := bookIdentity(book.Name, book.Author)
+			if i, ok := index[key]; ok {
+				f.books[i].Matches = append(f.books[i].Matches, match)
+				continue
+			}
+			index[key] = len(f.books)
+			f.books = append(f.books, bookEntry{
+				Key: key, Title: book.Name, Author: book.Author,
+				Matches: []bookMatch{match},
+			})
+		}
+	}
+}
+
+// visibleEntries applies the exact filter. The merged list is untouched, so
+// toggling the filter is instant and lossless.
+func (f *findModel) visibleEntries() []bookEntry {
+	if !f.exact {
+		return f.books
+	}
+	keyword := f.exactKeyword()
+	if keyword == "" {
+		return f.books
+	}
+	visible := make([]bookEntry, 0, len(f.books))
+	for _, entry := range f.books {
+		if matchesExact(entry.Title, entry.Author, keyword) {
+			visible = append(visible, entry)
+		}
+	}
+	return visible
+}
+
+// foldedCount is how many books are hidden behind the preview cap right now.
+func (f *findModel) foldedCount() int {
+	visible := len(f.visibleEntries())
+	if f.expanded || visible <= bookPreviewLimit {
+		return 0
+	}
+	return visible - bookPreviewLimit
+}
+
+// hasFolded reports whether the list currently hides books behind the cap.
+func (f *findModel) hasFolded() bool {
+	return f.foldedCount() > 0 || (f.expanded && len(f.visibleEntries()) > bookPreviewLimit)
+}
+
+// entryByKey looks up a merged book by its identity key.
+func (f *findModel) entryByKey(key string) (bookEntry, bool) {
+	for _, entry := range f.books {
+		if entry.Key == key {
+			return entry, true
+		}
+	}
+	return bookEntry{}, false
+}
+
+// sourceStats summarises the per-source search state for the page header.
+func (f *findModel) sourceStats() (done, running, failed, stopped int) {
+	for _, group := range f.groups {
+		switch group.State {
+		case groupDone:
+			done++
+		case groupRunning:
+			running++
+		case groupFailed:
+			failed++
+		case groupStopped:
+			stopped++
+		}
+	}
+	return
+}
+
+// rawResultCount is how many rows the sources returned before merging.
+func (f *findModel) rawResultCount() int {
+	total := 0
+	for _, group := range f.groups {
+		total += len(group.Books)
+	}
+	return total
 }
 
 func (f *findModel) init() {
@@ -167,26 +358,37 @@ func sourceLabel(name, url string) string {
 }
 
 func (f *findModel) resultRows() []findRow {
-	var rows []findRow
-	multi := len(f.groups) > 1
-	for gi := range f.groups {
-		group := &f.groups[gi]
-		showHeader := multi || group.State != groupDone || len(group.Books) == 0
-		if showHeader {
-			rows = append(rows, findRow{groupIndex: gi})
+	entries := f.visibleEntries()
+	limit := len(entries)
+	if f.foldedCount() > 0 {
+		limit = bookPreviewLimit
+	}
+	rows := make([]findRow, 0, limit+1)
+	for bi := 0; bi < limit; bi++ {
+		entry := entries[bi]
+		text := entry.Title
+		if strings.TrimSpace(entry.Author) != "" {
+			text += " — " + entry.Author
 		}
-		for bi, book := range group.Books {
-			text := book.Name
-			if book.Author != "" {
-				text += " — " + book.Author
-			}
-			if !showHeader && f.scope.All {
-				text += "  [" + sourceLabel(group.SourceName, group.SourceURL) + "]"
-			}
-			rows = append(rows, findRow{
-				groupIndex: gi, bookIndex: bi, isBook: true,
-				key: findBookKey(group.SourceURL, book.BookURL), text: text,
-			})
+		// Show how many sources carry this book, and which one answered
+		// fastest, so the choice ahead is visible before opening anything.
+		if len(entry.Matches) > 1 {
+			text += fmt.Sprintf("  [%d 个源]", len(entry.Matches))
+		} else if f.scope.All && len(f.groups) > 1 {
+			text += "  [" + sourceLabel(entry.Matches[0].SourceName, entry.Matches[0].SourceURL) + "]"
+		}
+		rows = append(rows, findRow{
+			bookIndex: bi, isBook: true,
+			key: entry.Key, text: text,
+		})
+	}
+	if len(entries) > bookPreviewLimit {
+		if f.expanded {
+			rows = append(rows, findRow{isMore: true, text: "… 收起列表（按 x 或点这一行）"})
+		} else {
+			hidden := len(entries) - limit
+			rows = append(rows, findRow{isMore: true, hidden: hidden,
+				text: fmt.Sprintf("… 还有 %d 本未显示（按 x 或点这一行展开）", hidden)})
 		}
 	}
 	return rows
@@ -207,7 +409,6 @@ func (f *findModel) selectedRowIndex(rows []findRow) int {
 	}
 	return -1
 }
-
 func (f *findModel) ensureSelection() {
 	rows := f.resultRows()
 	idx := f.selectedRowIndex(rows)
@@ -218,19 +419,13 @@ func (f *findModel) ensureSelection() {
 	}
 }
 
-func (f *findModel) selectedBook() (engine.Book, bool) {
+// selectedEntry returns the merged book under the cursor.
+func (f *findModel) selectedEntry() (bookEntry, bool) {
 	f.ensureSelection()
 	if f.selectedKey == "" {
-		return engine.Book{}, false
+		return bookEntry{}, false
 	}
-	for gi := range f.groups {
-		for _, book := range f.groups[gi].Books {
-			if findBookKey(f.groups[gi].SourceURL, book.BookURL) == f.selectedKey {
-				return book, true
-			}
-		}
-	}
-	return engine.Book{}, false
+	return f.entryByKey(f.selectedKey)
 }
 
 func (f *findModel) moveSelection(rows []findRow, delta int) {
@@ -247,15 +442,12 @@ func (f *findModel) moveSelection(rows []findRow, delta int) {
 		delta = -delta
 	}
 	for n := 0; n < delta; n++ {
-		next := idx
-		for {
+		next := idx + step
+		for next >= 0 && next < len(rows) && !rows[next].isBook {
 			next += step
-			if next < 0 || next >= len(rows) {
-				return
-			}
-			if rows[next].isBook {
-				break
-			}
+		}
+		if next < 0 || next >= len(rows) {
+			break // keep the furthest row reached, e.g. End before a fold row
 		}
 		idx = next
 	}
@@ -270,10 +462,77 @@ func (f *findModel) searchableCount(a *App) int {
 }
 
 func (f *findModel) scopeLabel(a *App) string {
+	label := ""
 	if f.scope.All {
-		return fmt.Sprintf("范围: 全部已启用（%d）", f.searchableCount(a))
+		label = fmt.Sprintf("范围: 全部已启用（%d）", f.searchableCount(a))
+	} else {
+		label = "范围: 仅《" + f.scope.SourceName + "》"
 	}
-	return "范围: 仅《" + f.scope.SourceName + "》"
+	if f.exact {
+		label += " · 精准: 开"
+	}
+	return label
+}
+
+// summaryLine reports the outcome of the search in one line, replacing the
+// per-source group headers the list used to carry.
+func (f *findModel) summaryLine() string {
+	if len(f.groups) == 0 && !f.running {
+		return ""
+	}
+	done, running, failed, stopped := f.sourceStats()
+	raw := f.rawResultCount()
+	visible := len(f.visibleEntries())
+	var parts []string
+	if f.exact {
+		if filtered := len(f.books) - visible; filtered > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条结果 · 精准匹配 %d 本（过滤 %d 本）", raw, visible, filtered))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d 条结果 · 精准匹配 %d 本", raw, visible))
+		}
+	} else {
+		parts = append(parts, fmt.Sprintf("%d 条结果合并为 %d 本书", raw, visible))
+	}
+	total := len(f.groups)
+	switch {
+	case running > 0:
+		parts = append(parts, fmt.Sprintf("搜索中 %d/%d 个书源", running, total))
+	case done > 0:
+		parts = append(parts, fmt.Sprintf("来自 %d 个书源", done))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个书源失败，按 v 查看", failed))
+	}
+	if stopped > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个已停止", stopped))
+	}
+	switch {
+	case f.foldedCount() > 0:
+		parts = append(parts, fmt.Sprintf("已折叠 %d 本，按 x 展开", f.foldedCount()))
+	case f.expanded && len(f.visibleEntries()) > bookPreviewLimit:
+		parts = append(parts, "已展开全部，按 x 收起")
+	}
+	return strings.Join(parts, " · ")
+}
+
+// toggleExactSearch switches the exact-title/author filter. Results are already
+// in memory, so this re-filters instantly and restores everything when turned
+// off; nothing is refetched.
+func (a *App) toggleExactSearch() {
+	f := &a.find
+	f.exact = !f.exact
+	f.ensureSelection()
+	if !f.exact {
+		a.setNotice("", fmt.Sprintf("精准匹配已关闭：显示合并后的全部 %d 本书", len(f.books)))
+		return
+	}
+	keyword := f.exactKeyword()
+	if keyword == "" {
+		a.setNotice("", "精准匹配已开启：只显示书名或作者与关键词完全一致的结果")
+		return
+	}
+	matched, total := len(f.visibleEntries()), len(f.books)
+	a.setNotice("", fmt.Sprintf("精准匹配已开启：%d 本书中 %d 本与“%s”完全一致", total, matched, keyword))
 }
 
 func (f *findModel) scopeUnavailable(a *App) bool {
@@ -288,25 +547,6 @@ func (f *findModel) scopeUnavailable(a *App) bool {
 		return true
 	}
 	return entry.Capability.Level == source.SupportUnsupported
-}
-
-func (f *findModel) groupLabel(group searchGroup) string {
-	name := sourceLabel(group.SourceName, group.SourceURL)
-	switch group.State {
-	case groupRunning:
-		return "… " + name + " · 搜索中"
-	case groupFailed:
-		return "✗ " + name + " · 搜索失败"
-	case groupStopped:
-		return "· " + name + " · 已停止"
-	case groupDone:
-		if len(group.Books) == 0 {
-			return "✓ " + name + " · 未找到"
-		}
-		return fmt.Sprintf("✓ %s · 找到 %d 本", name, len(group.Books))
-	default:
-		return name
-	}
 }
 
 func (a *App) updateFind(msg tea.KeyMsg) tea.Cmd {
@@ -325,6 +565,10 @@ func (a *App) updateFindInput(msg tea.KeyMsg) tea.Cmd {
 	key := msg.String()
 	if key == "ctrl+f" {
 		f.openScopeOverlay(a)
+		return nil
+	}
+	if key == "ctrl+e" {
+		a.toggleExactSearch()
 		return nil
 	}
 	switch key {
@@ -369,6 +613,13 @@ func (a *App) updateFindList(msg tea.KeyMsg) tea.Cmd {
 	switch key {
 	case "ctrl+f":
 		f.openScopeOverlay(a)
+	case "ctrl+e":
+		a.toggleExactSearch()
+	case "x":
+		if len(f.visibleEntries()) > bookPreviewLimit {
+			f.expanded = !f.expanded
+			f.ensureSelection()
+		}
 	case "v":
 		f.openSourceStatusOverlay(a)
 	case "/", "tab", "shift+tab":
@@ -458,8 +709,11 @@ func (a *App) resetSearchResults() {
 	f.pending = 0
 	f.autoFocus = false
 	f.groups = nil
+	f.books = nil
 	f.selectedKey = ""
 	f.lastErr = ""
+	f.activeQuery = ""
+	f.expanded = false
 }
 
 func (f *findModel) openSourceStatusOverlay(a *App) {
@@ -467,21 +721,27 @@ func (f *findModel) openSourceStatusOverlay(a *App) {
 		a.openDetailOverlay("sourceStatus", "来源状态", []string{"还没有搜索记录。输入关键词并按 Enter 开始搜索。"})
 		return
 	}
-	var lines []string
+	lines := []string{
+		fmt.Sprintf("合并后 %d 本书（书源共返回 %d 条结果）", len(f.books), f.rawResultCount()),
+		"",
+	}
 	for _, group := range f.groups {
 		name := sourceLabel(group.SourceName, group.SourceURL)
 		switch group.State {
 		case groupRunning:
 			lines = append(lines, fmt.Sprintf("… %s：仍在搜索", name))
 		case groupDone:
-			lines = append(lines, fmt.Sprintf("✓ %s：%d 本，用时 %s", name, len(group.Books),
-				group.Duration.Round(time.Millisecond)))
+			lines = append(lines, fmt.Sprintf("✓ %s：%d 条结果，用时 %s", name, len(group.Books),
+				shortDuration(group.Duration)))
 		case groupStopped:
 			lines = append(lines, fmt.Sprintf("· %s：已停止（保留已返回的 %d 本）", name, len(group.Books)))
 		case groupFailed:
-			lines = append(lines, fmt.Sprintf("✗ %s：搜索失败，用时 %s", name, group.Duration.Round(time.Millisecond)))
+			lines = append(lines, fmt.Sprintf("✗ %s：搜索失败，用时 %s", name, shortDuration(group.Duration)))
 			lines = append(lines, wrapPrefixed("    原因: ", group.Err, 80)...)
 		}
+	}
+	if f.exact {
+		lines = append(lines, "", "精准匹配：开（只保留书名或作者与关键词完全一致的结果）")
 	}
 	a.openDetailOverlay("sourceStatus", "来源状态", lines)
 }
@@ -504,6 +764,7 @@ func (a *App) startSearch() tea.Cmd {
 	f.autoFocus = false
 	f.lastErr = ""
 	f.selectedKey = ""
+	f.activeQuery = key
 
 	var entries []catalog.Entry
 	if !f.scope.All {
@@ -535,6 +796,8 @@ func (a *App) startSearch() tea.Cmd {
 	f.pending = len(entries)
 	f.autoFocus = true
 	f.queryAtStart = f.input.Value()
+	f.books = nil
+	f.expanded = false
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 	ch := make(chan searchDoneMsg, len(entries))
@@ -616,6 +879,7 @@ func (a *App) onSearchDone(msg searchDoneMsg) tea.Cmd {
 		f.input.Blur()
 		f.autoFocus = false
 	}
+	f.rebuildBooks()
 	f.ensureSelection()
 	f.pending--
 	if f.pending < 0 {
@@ -633,34 +897,101 @@ func (a *App) onSearchDone(msg searchDoneMsg) tea.Cmd {
 	return waitSearchCmd(f.ch)
 }
 
+// openSelectedBook decides how to reach the chapter list for the highlighted
+// book: directly when only one source has it, through a source picker when
+// several do, and instantly when a draft for it is already loaded.
 func (a *App) openSelectedBook() tea.Cmd {
 	f := &a.find
-	book, ok := f.selectedBook()
-	if !ok || f.selectedKey == "" {
+	entry, ok := f.selectedEntry()
+	if !ok {
 		return nil
 	}
-	key := f.selectedKey
-	sourceURL := strings.SplitN(key, "\x00", 2)[0]
-	if book.SourceURL == "" {
-		book.SourceURL = sourceURL
-	}
-	f.currentBookKey = key
-	if draft, exists := f.drafts[key]; exists {
-		if draft.Loaded || draft.Loading {
-			if draft.Loaded {
-				a.setNotice("", "")
-			}
-			return nil
+	if draft, exists := f.drafts[entry.Key]; exists && (draft.Loaded || draft.Loading) {
+		f.currentBookKey = entry.Key
+		if draft.Loaded {
+			a.setNotice("", "")
 		}
-		// A previous load failed or was canceled: retry when it is reopened.
-		return a.loadBookDraft(draft, false)
+		return nil
 	}
-	draft := &bookDraft{
-		Key: key, SourceURL: sourceURL, Book: book,
-		Selected: map[int]bool{},
+	f.currentBookKey = entry.Key
+	if len(entry.Matches) == 1 {
+		return a.openBookSource(entry, entry.Matches[0])
 	}
-	f.drafts[key] = draft
+	// Several sources have this book: let the user pick before any chapter is
+	// fetched. The picker lists the fastest source first.
+	a.openBookSourcePicker(entry, "")
+	return nil
+}
+
+// openBookSource loads (or reloads) the chapter list of a book from one source.
+// Switching source on an already loaded draft keeps the chapter selection where
+// the titles still match.
+func (a *App) openBookSource(entry bookEntry, match bookMatch) tea.Cmd {
+	f := &a.find
+	f.currentBookKey = entry.Key
+	draft, exists := f.drafts[entry.Key]
+	if !exists {
+		draft = &bookDraft{Key: entry.Key, Selected: map[int]bool{}}
+		f.drafts[entry.Key] = draft
+	}
+	if draft.Loaded && draft.SourceURL == match.SourceURL {
+		// Same source already loaded: nothing to refetch.
+		return nil
+	}
+	if draft.Loaded && draft.SourceURL != "" && draft.SourceURL != match.SourceURL {
+		// Different source: keep the selection by chapter title where possible.
+		draft.SwitchFrom = draft.SourceURL
+	}
+	book := match.Book
+	if book.SourceURL == "" {
+		book.SourceURL = match.SourceURL
+	}
+	if book.SourceName == "" {
+		book.SourceName = match.SourceName
+	}
+	draft.SourceURL = match.SourceURL
+	draft.Book = book
 	return a.loadBookDraft(draft, false)
+}
+
+// openBookSourcePicker shows the sources that carry a book, fastest first, with
+// their search time and result position.
+func (a *App) openBookSourcePicker(entry bookEntry, current string) {
+	matches := append([]bookMatch(nil), entry.Matches...)
+	sort.SliceStable(matches, func(i, j int) bool {
+		di, dj := matches[i].Duration, matches[j].Duration
+		if di <= 0 {
+			di = 1 << 62
+		}
+		if dj <= 0 {
+			dj = 1 << 62
+		}
+		return di < dj
+	})
+	choices := make([]string, 0, len(matches))
+	values := make([]string, 0, len(matches))
+	cursor := 0
+	for i, match := range matches {
+		label := sourceLabel(match.SourceName, match.SourceURL)
+		if i == 0 && match.Duration > 0 {
+			label += "  ★ 最快"
+		}
+		label += fmt.Sprintf("  · 搜索 %s · 第 %d 条结果", shortDuration(match.Duration), match.Rank+1)
+		if current != "" && match.SourceURL == current {
+			label += "  ● 当前"
+			cursor = i
+		}
+		choices = append(choices, label)
+		values = append(values, match.SourceURL)
+	}
+	lines := []string{
+		fmt.Sprintf("《%s》有 %d 个书源可下载，选择其中一个：", entry.Title, len(matches)),
+		"按搜索用时从快到慢排列；不同书源的目录和正文可能不同。",
+	}
+	a.openChoiceOverlay("bookSource", "选择下载来源", lines, choices, values, cursor, false)
+	if a.overlay != nil {
+		a.overlay.payload = entry.Key
+	}
 }
 
 func (a *App) loadBookDraft(draft *bookDraft, refresh bool) tea.Cmd {
@@ -748,13 +1079,29 @@ func (a *App) onTOCLoaded(msg tocLoadedMsg) tea.Cmd {
 	oldChapters := draft.Chapters
 	oldSelected := draft.Selected
 	hadSelection := draft.Loaded
+	switching := draft.SwitchFrom != ""
+	draft.SwitchFrom = ""
 
 	draft.Book = msg.book
 	draft.Chapters = msg.chapters
 	if draft.SourceURL == "" {
 		draft.SourceURL = msg.book.SourceURL
 	}
-	if wasRefresh && hadSelection {
+	if switching {
+		// Chapter URLs differ between sources, so match by title.
+		selected, kept := preserveSelectionByTitle(oldChapters, oldSelected, msg.chapters)
+		if len(selected) == 0 {
+			for _, chapter := range msg.chapters {
+				if !chapter.IsVolume && chapter.URL != "" {
+					selected[chapter.Index] = true
+				}
+			}
+			kept = len(selected)
+		}
+		draft.Selected = selected
+		a.setNotice("ok", fmt.Sprintf("已切换到《%s》，共 %d 项；按标题保留 %d 个已选章节",
+			sourceLabel(draft.Book.SourceName, draft.SourceURL), len(msg.chapters), kept))
+	} else if wasRefresh && hadSelection {
 		selected, dropped := preserveSelection(oldChapters, oldSelected, msg.chapters)
 		draft.Selected = selected
 		if dropped > 0 {
@@ -841,6 +1188,41 @@ func preserveSelection(oldChapters []engine.Chapter, oldSelected map[int]bool, n
 		}
 	}
 	return selected, selectedCountOld - len(selected)
+}
+
+// preserveSelectionByTitle keeps the selection across sources, where chapter
+// URLs differ but titles usually do not.
+func preserveSelectionByTitle(oldChapters []engine.Chapter, oldSelected map[int]bool, newChapters []engine.Chapter) (map[int]bool, int) {
+	selectedTitles := map[string]bool{}
+	for _, chapter := range oldChapters {
+		if oldSelected[chapter.Index] && strings.TrimSpace(chapter.Title) != "" {
+			selectedTitles[strings.ToLower(strings.TrimSpace(chapter.Title))] = true
+		}
+	}
+	selected := map[int]bool{}
+	for _, chapter := range newChapters {
+		if chapter.IsVolume || chapter.URL == "" {
+			continue
+		}
+		if selectedTitles[strings.ToLower(strings.TrimSpace(chapter.Title))] {
+			selected[chapter.Index] = true
+		}
+	}
+	return selected, len(selected)
+}
+
+// shortDuration renders a search duration compactly for inline labels.
+func shortDuration(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "未知"
+	case d < time.Second:
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	case d < 10*time.Second:
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	default:
+		return fmt.Sprintf("%.0fs", d.Seconds())
+	}
 }
 
 func downloadableCount(chapters []engine.Chapter) int {
@@ -962,6 +1344,13 @@ func (a *App) updateBook(msg tea.KeyMsg) tea.Cmd {
 		a.openInputOverlay("jump", "跳转章节", "输入序号或标题片段：", "", false)
 	case "enter", "d":
 		a.openDownloadSheet()
+	case "s":
+		// Change the source for this book without losing the chapter draft.
+		if entry, ok := f.entryByKey(f.currentBookKey); ok && len(entry.Matches) > 1 {
+			a.openBookSourcePicker(entry, draft.SourceURL)
+		} else if ok {
+			a.setNotice("", "这本书只有一个书源可用")
+		}
 	}
 	return nil
 }
@@ -1163,7 +1552,14 @@ func (a *App) updateDownloadOverlay(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-func (f *findModel) sheetLines(width int) []string {
+type sheetOption struct {
+	index    int
+	checked  bool
+	label    string
+	disabled bool
+}
+
+func (f *findModel) sheetLines(a *App, width int) []string {
 	draft := f.drafts[f.currentBookKey]
 	if draft == nil || draft.Sheet == nil {
 		return []string{"没有打开的下载面板"}
@@ -1175,24 +1571,55 @@ func (f *findModel) sheetLines(width int) []string {
 		"",
 		fmt.Sprintf("已选        %d / 可下载 %d 章（卷标题不下载）", selectedCount(draft), downloadableCount(draft.Chapters)),
 	}
-	option := func(index int, checked bool, label string, disabled bool) string {
+	renderOption := func(option sheetOption) (string, int) {
 		mark := "[ ]"
-		if checked && !disabled {
+		if option.checked && !option.disabled {
 			mark = "[x]"
 		}
-		focus := "  "
-		text := focus + mark + " " + label
-		if disabled {
-			text += "（需 EPUB）"
-			return styleDim.Render(truncate(text, width))
+		plain := mark + " " + option.label
+		if option.disabled {
+			plain += "（需 EPUB）"
+			return styleDim.Render(truncate(plain, width)), displayWidth(plain)
 		}
-		if index == sheet.Cursor {
-			return styleSelected.Render(truncate("▶ "+mark+" "+label, width))
+		if option.index == sheet.Cursor {
+			text := "▶ " + plain
+			return styleSelected.Render(truncate(text, width)), displayWidth(text)
 		}
-		return "  " + mark + " " + label
+		return "  " + plain, displayWidth(plain) + 2
 	}
-	lines = append(lines, "格式        "+option(0, sheet.TXT, "TXT", false)+"   "+option(1, sheet.EPUB, "EPUB", false))
-	lines = append(lines, "EPUB        "+option(2, sheet.Cover, "嵌入封面", !sheet.EPUB)+"   "+option(3, sheet.Images, "嵌入正文图片", !sheet.EPUB))
+	writeRow := func(prefix string, options []sheetOption) string {
+		row := len(lines)
+		line := prefix
+		x := displayWidth(prefix)
+		for i, option := range options {
+			if i > 0 {
+				line += "   "
+				x += 3
+			}
+			if x >= width {
+				break
+			}
+			text, w := renderOption(option)
+			if x+w > width {
+				w = width - x
+				text = truncate(text, w)
+			}
+			// Every option is clickable, including disabled ones: clicking them
+			// explains why they are unavailable instead of doing nothing.
+			a.markHit(x, row, w, hitTarget{kind: hitSheetOption, index: option.index})
+			line += text
+			x += w
+		}
+		return line
+	}
+	lines = append(lines, writeRow("格式        ", []sheetOption{
+		{index: 0, checked: sheet.TXT, label: "TXT"},
+		{index: 1, checked: sheet.EPUB, label: "EPUB"},
+	}))
+	lines = append(lines, writeRow("EPUB        ", []sheetOption{
+		{index: 2, checked: sheet.Cover, label: "嵌入封面", disabled: !sheet.EPUB},
+		{index: 3, checked: sheet.Images, label: "嵌入正文图片", disabled: !sheet.EPUB},
+	}))
 	// Show the full output directory by wrapping instead of truncating the tail.
 	lines = append(lines, wrapPrefixed("输出目录    ", valueOr(sheet.OutputDir, "（未设置）"), width)...)
 	lines = append(lines, styleDim.Render(truncate("说明        完成后在“下载”页查看进度；失败章节不会生成半成品。", width)))
@@ -1200,6 +1627,10 @@ func (f *findModel) sheetLines(width int) []string {
 	if sheet.Err != "" {
 		lines = append(lines, "", styleErr.Render(truncate("✗ "+sheet.Err, width)))
 	}
+	lines = append(lines, "", renderDialogButtons(a, []dialogButton{
+		{label: "开始下载", hint: "Enter", kind: hitDialogConfirm, primary: true},
+		{label: "返回", hint: "Esc", kind: hitDialogCancel},
+	}, len(lines)+1, width))
 	return lines
 }
 
@@ -1321,6 +1752,10 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 		if len(a.catalog.Issues) > 0 {
 			lines = append(lines, "", fmt.Sprintf("  ! 书源目录有 %d 个问题，按 3 到书源页查看详情。", len(a.catalog.Issues)))
 		}
+		lines = append(lines, "", a.renderBar([]barButton{
+			{label: "打开书源页", hint: "3", action: "3", primary: true},
+			{label: "帮助", hint: "?", action: "?"},
+		}, len(lines)+1, width))
 		return clipLines(lines, width, bodyHeight)
 	}
 
@@ -1353,6 +1788,14 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 		scopeLine = styleErr.Render("  " + f.scopeLabel(a) + " 已禁用或不可用   Ctrl+F 更换范围")
 	}
 	header := []string{truncate(searchLine, width), truncate(scopeLine, width)}
+	// Clicking the search or scope line is a shortcut for / and Ctrl+F.
+	a.markHit(0, 0, width, hitTarget{kind: hitButton, key: "/"})
+	a.markHit(0, 1, width, hitTarget{kind: hitButton, key: "ctrl+f"})
+	// One line replaces the old per-source group headers: how many rows the
+	// sources returned, how many books that became, and what is still running.
+	if summary := f.summaryLine(); summary != "" {
+		header = append(header, styleDim.Render(truncate(summary, width)))
+	}
 
 	rows := f.resultRows()
 	selectedIdx := f.selectedRowIndex(rows)
@@ -1363,29 +1806,23 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 	// Helper to render a row as plain/styled text of a given width.
 	renderRow := func(i int, rowWidth int, selected bool) string {
 		row := rows[i]
-		if !row.isBook {
-			group := f.groups[row.groupIndex]
-			label := f.groupLabel(group)
-			switch group.State {
-			case groupFailed:
-				return styleErr.Render(truncate("  "+label, rowWidth))
-			case groupDone:
-				return styleHead.Render(truncate("  "+label, rowWidth))
-			case groupStopped:
-				return styleWarn.Render(truncate("  "+label, rowWidth))
-			default:
-				return styleDim.Render(truncate("  "+label, rowWidth))
-			}
+		if row.isMore {
+			return styleDim.Render(truncate("  "+row.text, rowWidth))
 		}
 		return fillSelected("    "+row.text, selected, rowWidth)
 	}
 
 	var emptyReason string
 	emptyStyle := styleDim
-	if f.lastErr != "" {
+	switch {
+	case f.lastErr != "":
 		emptyReason = f.lastErr
 		emptyStyle = styleWarn
-	} else if !f.running && len(f.groups) == 0 {
+	case f.exact && len(f.books) > 0:
+		emptyReason = fmt.Sprintf("没有书名或作者与“%s”完全一致的书；按 Ctrl+E 关闭精准匹配即可看到全部 %d 本。",
+			f.exactKeyword(), len(f.books))
+		emptyStyle = styleWarn
+	case !f.running && len(f.groups) == 0:
 		emptyReason = "输入书名或作者后按 Enter 搜索；搜索完成后可用 ↓ 或 Tab 选择结果。"
 	}
 
@@ -1398,45 +1835,118 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 			previewRows = 1
 		}
 	}
+	// One row is always reserved for the clickable action bar.
 	var listHeight int
 	switch {
 	case split:
-		listHeight = bodyHeight - len(header)
+		listHeight = bodyHeight - len(header) - 1
 	case previewBelow:
-		listHeight = bodyHeight - len(header) - 1 - previewRows
+		listHeight = bodyHeight - len(header) - 1 - previewRows - 1
 	default:
-		listHeight = bodyHeight - len(header)
+		listHeight = bodyHeight - len(header) - 1
 	}
 	if listHeight < 1 {
 		listHeight = 1
 	}
 
 	var listLines []string
-	start, end := window(len(rows), maxInt(selectedIdx, 0), listHeight)
-	if selectedIdx < 0 {
-		start, end = 0, 0
+	start, end := 0, 0
+	switch {
+	case selectedIdx >= 0:
+		start, end = window(len(rows), selectedIdx, listHeight)
+	case len(rows) > 0:
+		// Nothing selectable (for example every source reported "not found",
+		// or the exact filter removed everything): still show the status rows
+		// so the page explains itself instead of looking blank.
+		end = len(rows)
+		if end > listHeight {
+			end = listHeight
+		}
 	}
 	for i := start; i < end; i++ {
-		listLines = append(listLines, renderRow(i, leftWidth, rows[i].isBook && i == selectedIdx))
+		row := rows[i]
+		switch {
+		case row.isBook:
+			a.markHit(0, len(header)+len(listLines), leftWidth, hitTarget{kind: hitFindBook, key: row.key})
+		case row.isMore:
+			a.markHit(0, len(header)+len(listLines), leftWidth, hitTarget{kind: hitMoreRow})
+		}
+		listLines = append(listLines, renderRow(i, leftWidth, row.isBook && i == selectedIdx))
 	}
-	for len(listLines) < listHeight {
-		listLines = append(listLines, "")
+	// The side-by-side layout needs both columns to be equally tall; the stacked
+	// layout lets the preview sit right under the last result instead of being
+	// pushed to the bottom of the screen.
+	if split {
+		for len(listLines) < listHeight {
+			listLines = append(listLines, "")
+		}
 	}
 	if len(rows) == 0 && listHeight > 0 {
-		lines := wrapPrefixed("  ", emptyReason, leftWidth)
+		empty := wrapPrefixed("  ", emptyReason, leftWidth)
 		if emptyReason == "" {
-			lines = []string{""}
+			empty = []string{""}
 		}
-		for i := 0; i < listHeight && i < len(lines); i++ {
-			listLines[i] = emptyStyle.Render(truncate(lines[i], leftWidth))
+		listLines = listLines[:0]
+		for i := 0; i < len(empty) && i < listHeight; i++ {
+			listLines = append(listLines, emptyStyle.Render(truncate(empty[i], leftWidth)))
+		}
+		if split {
+			for len(listLines) < listHeight {
+				listLines = append(listLines, "")
+			}
 		}
 	}
 
-	book, hasBook := f.selectedBook()
+	entry, hasEntry := f.selectedEntry()
+
+	bar := func(row int) string {
+		exactLabel := "精准"
+		if f.exact {
+			exactLabel = "精准:开"
+		} else {
+			exactLabel = "精准:关"
+		}
+		// The bar follows the focus: while the keyword box is active, Enter
+		// searches; once focus is on the results, Enter opens the selected book.
+		if f.focus == findFocusInput {
+			buttons := []barButton{
+				{label: "搜索", hint: "Enter", action: "search", primary: true},
+				{label: exactLabel, hint: "Ctrl+E", action: "ctrl+e"},
+				{label: "来源范围", hint: "Ctrl+F", action: "ctrl+f"},
+			}
+			if len(f.resultRows()) > 0 {
+				buttons = append(buttons, barButton{label: "到结果", hint: "Tab", action: "tab"})
+			}
+			if f.running {
+				buttons = append(buttons, barButton{label: "停止搜索", hint: "Esc", action: "esc"})
+			}
+			return a.renderBar(buttons, row, width)
+		}
+		buttons := []barButton{
+			{label: "改关键词", hint: "/", action: "/"},
+			{label: "打开", hint: "Enter", action: "enter", primary: true},
+		}
+		// Folding is contextual, so it sits next to the primary action where it
+		// stays visible even on a 60-column terminal.
+		if f.hasFolded() {
+			buttons = append(buttons, barButton{label: "展开/收起", hint: "x", action: "x"})
+		}
+		buttons = append(buttons,
+			barButton{label: exactLabel, hint: "Ctrl+E", action: "ctrl+e"},
+			barButton{label: "来源范围", hint: "Ctrl+F", action: "ctrl+f"},
+		)
+		if len(f.groups) > 0 {
+			buttons = append(buttons, barButton{label: "来源状态", hint: "v", action: "v"})
+		}
+		if f.running {
+			buttons = append(buttons, barButton{label: "停止搜索", hint: "Esc", action: "esc"})
+		}
+		return a.renderBar(buttons, row, width)
+	}
 
 	if split {
 		left := append(append([]string{}, header...), listLines...)
-		right := buildPreview(book, hasBook, previewRows, rightWidth, true)
+		right := buildPreview(entry, hasEntry, previewRows, rightWidth, true)
 		for i := range right {
 			right[i] = padRight(right[i], rightWidth)
 		}
@@ -1450,6 +1960,9 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 			}
 			lines = append(lines, padRight(left[i], leftWidth)+" │ "+rightPart)
 		}
+		if len(lines) < bodyHeight {
+			lines = append(lines, bar(len(lines)))
+		}
 		return lines
 	}
 
@@ -1457,27 +1970,37 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 	if previewBelow {
 		sep := make([]string, 0, 1+previewRows)
 		sep = append(sep, "")
-		sep = append(sep, buildPreview(book, hasBook, previewRows, width, false)...)
+		sep = append(sep, buildPreview(entry, hasEntry, previewRows, width, false)...)
 		lines = append(lines, sep...)
 	}
+	lines = append(lines, bar(len(lines)))
 	return lines
 }
 
-func buildPreview(book engine.Book, hasBook bool, rows, width int, expanded bool) []string {
+// buildPreview renders the detail pane for one merged book: which sources have
+// it, which is fastest, and the intro from the first source that returned it.
+func buildPreview(entry bookEntry, hasEntry bool, rows, width int, expanded bool) []string {
 	if rows <= 0 {
 		return nil
 	}
-	if !hasBook {
+	if !hasEntry {
 		lines := []string{styleDim.Render(truncate("选中一本书后在这里查看详情。", width))}
 		return clipLines(lines, width, rows)
 	}
 	if width < 8 {
 		return clipLines(nil, width, rows)
 	}
+	primary := entry.fastest()
+	book := primary.Book
+	sourceLine := "来源: " + sourceLabel(primary.SourceName, primary.SourceURL) + "（最快）"
+	if len(entry.Matches) > 1 {
+		sourceLine = fmt.Sprintf("来源: %d 个（最快 %s · %s）", len(entry.Matches),
+			sourceLabel(primary.SourceName, primary.SourceURL), shortDuration(primary.Duration))
+	}
 	lines := []string{
-		styleHead.Render(truncate(book.Name, width)),
-		styleDim.Render(truncate("作者: "+valueOr(book.Author, "未知")+" · 分类: "+valueOr(book.Kind, "未分类"), width)),
-		styleDim.Render(truncate("来源: "+valueOr(book.SourceName, "未知"), width)),
+		styleHead.Render(truncate(entry.Title, width)),
+		styleDim.Render(truncate("作者: "+valueOr(entry.Author, "未知")+" · 分类: "+valueOr(book.Kind, "未分类"), width)),
+		styleDim.Render(truncate(sourceLine, width)),
 		styleDim.Render(truncate("最新: "+valueOr(book.LastChapter, "未知"), width)),
 	}
 	if rows <= 4 {
@@ -1494,7 +2017,25 @@ func buildPreview(book engine.Book, hasBook bool, rows, width int, expanded bool
 	if !expanded && len(introLines) > maxIntro {
 		lines = append(lines, styleDim.Render("…"))
 	}
-	lines = append(lines, "", styleDim.Render("进入书籍页后按 Enter 打开下载选项；有些书源较慢，可按 Esc 停止等待。"))
+	if expanded && len(entry.Matches) > 1 {
+		lines = append(lines, "", styleDim.Render("可用的书源（快→慢）："))
+		matches := append([]bookMatch(nil), entry.Matches...)
+		sort.SliceStable(matches, func(i, j int) bool {
+			di, dj := matches[i].Duration, matches[j].Duration
+			if di <= 0 {
+				di = 1 << 62
+			}
+			if dj <= 0 {
+				dj = 1 << 62
+			}
+			return di < dj
+		})
+		for _, match := range matches {
+			lines = append(lines, styleDim.Render(truncate(fmt.Sprintf("  · %s  %s  第 %d 条",
+				sourceLabel(match.SourceName, match.SourceURL), shortDuration(match.Duration), match.Rank+1), width)))
+		}
+	}
+	lines = append(lines, "", styleDim.Render("Enter 选择书源并打开目录；书籍页按 s 可换源。"))
 	if expanded && strings.TrimSpace(book.BookURL) != "" {
 		lines = append(lines, "", styleDim.Render("地址: "+book.BookURL))
 	}
@@ -1508,6 +2049,8 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 	}
 	name := valueOr(draft.Book.Name, "未命名")
 	breadcrumb := styleHead.Render(truncate("找书 › 《"+name+"》", width))
+	// The breadcrumb doubles as a back button.
+	a.markHit(0, 0, width, hitTarget{kind: hitButton, key: "esc"})
 	sourceName := valueOr(draft.Book.SourceName, sourceLabel("", draft.SourceURL))
 	metaText := fmt.Sprintf("作者: %s · 来源: %s · 目录 %d 项", valueOr(draft.Book.Author, "未知"), sourceName, len(draft.Chapters))
 	meta := styleDim.Render(truncate(metaText, width))
@@ -1528,7 +2071,7 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 		return clipLines(lines, width, bodyHeight)
 	}
 
-	listHeight := bodyHeight - 3
+	listHeight := bodyHeight - 4 // breadcrumb, meta, summary, action bar
 	if listHeight < 1 {
 		listHeight = 1
 	}
@@ -1546,6 +2089,13 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 		if chapter.IsVIP {
 			row += "  [VIP]"
 		}
+		// Clicking the checkbox column toggles; clicking elsewhere only moves
+		// the cursor, so a mis-aimed click never silently changes the selection.
+		bodyRow := len(lines)
+		if !chapter.IsVolume && chapter.URL != "" {
+			a.markHit(0, bodyRow, 5, hitTarget{kind: hitChapterToggle, index: i})
+		}
+		a.markHit(5, bodyRow, maxInt(width-5, 1), hitTarget{kind: hitChapter, index: i})
 		if chapter.IsVolume {
 			row = styleDim.Render(truncate(row, width))
 			lines = append(lines, fillSelected(row, i == draft.Cursor, width))
@@ -1557,6 +2107,9 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 		lines = append(lines, "")
 	}
 	summary := fmt.Sprintf("已选 %d / 可下载 %d 章", selectedCount(draft), downloadableCount(draft.Chapters))
+	if len(draft.Chapters) > 0 {
+		summary += fmt.Sprintf("   显示 %d-%d / %d", start+1, end, len(draft.Chapters))
+	}
 	if draft.Refreshing || (draft.Loading && draft.Refreshing) {
 		summary += " · 正在刷新目录…"
 	}
@@ -1565,6 +2118,22 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 		style = styleWarn
 	}
 	lines = append(lines, style.Render(truncate(summary, width)))
+	buttons := []barButton{
+		{label: "开始下载", hint: "Enter", action: "enter", primary: true},
+	}
+	if entry, ok := f.entryByKey(f.currentBookKey); ok && len(entry.Matches) > 1 {
+		buttons = append(buttons, barButton{label: "换源", hint: "s", action: "s"})
+	}
+	buttons = append(buttons,
+		barButton{label: "勾选", hint: "Space", action: "space"},
+		barButton{label: "全选", hint: "a", action: "a"},
+		barButton{label: "清空", hint: "n", action: "n"},
+		barButton{label: "区间", hint: "r", action: "r"},
+		barButton{label: "跳转", hint: "g", action: "g"},
+		barButton{label: "刷新目录", hint: "Ctrl+R", action: "ctrl+r"},
+		barButton{label: "返回", hint: "Esc", action: "esc"},
+	)
+	lines = append(lines, a.renderBar(buttons, len(lines), width))
 	return clipLines(lines, width, bodyHeight)
 }
 
@@ -1580,22 +2149,31 @@ func (f *findModel) hints(a *App) (string, string) {
 		if draft.Err != "" && !draft.Loaded {
 			return "Ctrl+R 重试   Esc 返回搜索结果   2 下载   ? 帮助", "Ctrl+R 重试   Esc 返回   ? 帮助"
 		}
-		return "Space 勾选   a 全选   n 清空   r 区间   g 跳转   Enter 下载选项   Ctrl+R 刷新   Esc 返回   ? 帮助",
-			"Enter 下载选项   r 区间   Esc 返回   ? 帮助"
+		full := "Space 勾选   a 全选   n 清空   r 区间   g 跳转   Enter 下载选项   Ctrl+R 刷新"
+		short := "Enter 下载选项   r 区间"
+		if entry, ok := f.entryByKey(f.currentBookKey); ok && len(entry.Matches) > 1 {
+			full += "   s 换源"
+			short += "   s 换源"
+		}
+		return full + "   Esc 返回   ? 帮助", short + "   Esc 返回   ? 帮助"
 	}
 	if f.searchableCount(a) == 0 {
 		return "3 书源：添加、启用或导入   ? 帮助", "3 书源   ? 帮助"
 	}
 	if f.focus == findFocusInput {
 		if f.running {
-			return "Enter 重新搜索   Tab 到结果   Ctrl+F 来源范围   Esc 停止搜索",
-				"Enter 搜索   Tab 结果   Ctrl+F 范围   Esc 停止"
+			return "Enter 重新搜索   Tab 到结果   Ctrl+E 精准匹配   Ctrl+F 来源范围   Esc 停止搜索",
+				"Enter 搜索   Tab 结果   Ctrl+E 精准   Esc 停止"
 		}
-		return "Enter 搜索   Tab 到结果   Ctrl+F 来源范围   Esc 离开输入框",
-			"Enter 搜索   Tab 结果   Ctrl+F 范围   Esc 离开输入"
+		return "Enter 搜索   Tab 到结果   Ctrl+E 精准匹配   Ctrl+F 来源范围   Esc 离开输入框",
+			"Enter 搜索   Tab 结果   Ctrl+E 精准   Esc 离开输入"
 	}
-	full := "↑↓ 选择结果   Enter 查看目录   / 修改关键词   Ctrl+F 来源范围"
-	short := "Enter 看目录   / 搜索   Ctrl+F 范围"
+	full := "↑↓ 选择结果   Enter 查看目录   / 修改关键词   Ctrl+E 精准匹配   Ctrl+F 来源范围"
+	short := "Enter 看目录   / 搜索   Ctrl+E 精准   Ctrl+F 范围"
+	if f.hasFolded() {
+		full += "   x 展开/收起"
+		short += "   x 展开"
+	}
 	if len(f.groups) > 0 {
 		full += "   v 来源状态"
 		short += "   v 状态"

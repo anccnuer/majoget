@@ -2,6 +2,7 @@
 /legado-tui.exe
 /legado-cli.exe
 /dist/
+/download/
 /downloads/
 
 # Local runtime data

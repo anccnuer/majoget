@@ -395,6 +395,10 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 		lines = append(lines, "", "还没有下载任务。", "",
 			"到“找书”里搜索并打开一本书，在目录页按 Enter 打开下载选项，确认后任务会出现在这里。",
 			"暂停或退出不会丢失已完成的章节；完成的任务可按 o 打开输出文件夹。")
+		lines = append(lines, "", a.renderBar([]barButton{
+			{label: "去搜书", hint: "1", action: "1", primary: true},
+			{label: "帮助", hint: "?", action: "?"},
+		}, len(lines)+1, width))
 		return clipLines(lines, width, bodyHeight)
 	}
 	rows := groupTaskRows(a.tasks)
@@ -415,11 +419,11 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 		}
 	}
 
-	detailsCount := 5
+	detailsCount := 4
 	if bodyHeight < 12 {
 		detailsCount = 2
 	}
-	listHeight := bodyHeight - 1 - 1 - detailsCount
+	listHeight := bodyHeight - 1 - detailsCount - 1 // title, details, action bar
 	if listHeight < 1 {
 		listHeight = 1
 	}
@@ -434,12 +438,12 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 		progress := progressBar(task.DoneCount, task.ChapterCount, 10)
 		text := fmt.Sprintf("[%s] %s  %d/%d %s  %s", taskStatusLabel(task.Status), valueOr(task.Book.Name, "未命名"),
 			task.DoneCount, task.ChapterCount, progress, formatLabel(task.Formats))
+		a.markHit(0, len(lines), width, hitTarget{kind: hitTask, id: task.ID})
 		lines = append(lines, fillSelected("  "+text, i == selectedIdx, width))
 	}
 	for len(lines) < 1+listHeight {
 		lines = append(lines, "")
 	}
-	lines = append(lines, "")
 	task, ok := d.selected(a.tasks)
 	if !ok {
 		for i := 0; i < detailsCount; i++ {
@@ -480,7 +484,34 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 		detail = append(detail, "")
 	}
 	lines = append(lines, detail...)
+	lines = append(lines, a.renderBar(taskButtons(task), len(lines), width))
 	return clipLines(lines, width, bodyHeight)
+}
+
+// taskButtons builds the clickable action bar for the selected task. It mirrors
+// the footer hints so the mouse and keyboard never diverge.
+func taskButtons(task store.Task) []barButton {
+	var buttons []barButton
+	if taskCanPause(task) {
+		buttons = append(buttons, barButton{label: "暂停", hint: "p", action: "p"})
+	}
+	if taskCanCancel(task) {
+		buttons = append(buttons, barButton{label: "取消", hint: "x", action: "x"})
+	}
+	if taskCanResume(task) {
+		buttons = append(buttons, barButton{label: retryLabel(task), hint: "r", action: "r"})
+	}
+	if taskHasOutputs(task) {
+		buttons = append(buttons, barButton{label: "文件夹", hint: "o", action: "o"})
+	}
+	if taskCanDelete(task) {
+		buttons = append(buttons, barButton{label: "移除记录", hint: "d", action: "d"})
+	}
+	buttons = append(buttons, barButton{label: "详情", hint: "Enter", action: "enter"})
+	if len(buttons) > 0 {
+		buttons[0].primary = true
+	}
+	return buttons
 }
 
 func (d *downloadsModel) hints(a *App) (string, string) {

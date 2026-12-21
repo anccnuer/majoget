@@ -182,6 +182,8 @@ func (h *harness) press(key string) tea.Cmd {
 		return h.send(tea.KeyMsg{Type: tea.KeySpace})
 	case "ctrl+f":
 		return h.send(tea.KeyMsg{Type: tea.KeyCtrlF})
+	case "ctrl+e":
+		return h.send(tea.KeyMsg{Type: tea.KeyCtrlE})
 	case "ctrl+r":
 		return h.send(tea.KeyMsg{Type: tea.KeyCtrlR})
 	case "ctrl+u":

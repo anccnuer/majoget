@@ -330,8 +330,18 @@ func TestFrozenExportOptionsAndDeleteTask(t *testing.T) {
 	if _, err := os.Stat(cacheDir); err != nil {
 		t.Fatalf("chapter cache missing before delete: %v", err)
 	}
-	if err := manager.DeleteTask(task.ID); err != nil {
-		t.Fatalf("DeleteTask: %v", err)
+	// The worker clears its in-memory active id just after it writes the final
+	// status, so a delete that lands in that window is told to retry.
+	var deleteErr error
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		deleteErr = manager.DeleteTask(task.ID)
+		if deleteErr == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if deleteErr != nil {
+		t.Fatalf("DeleteTask: %v", deleteErr)
 	}
 	if _, err := st.GetTask(task.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("task still present after delete: %v", err)

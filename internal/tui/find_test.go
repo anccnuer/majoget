@@ -79,7 +79,13 @@ func newFakeBookSite(t *testing.T, blockTOC bool) *fakeBookSite {
 		_, _ = fmt.Fprintf(w, `<div id="content"><p>%s 正文内容。</p></div>`, name)
 	})
 	s.server = httptest.NewServer(mux)
-	t.Cleanup(s.server.Close)
+	t.Cleanup(func() {
+		// Release any handler still waiting on the TOC gate before closing:
+		// httptest.Server.Close waits for in-flight requests, so closing first
+		// would deadlock whenever a test fails before releasing the gate.
+		s.releaseTOC()
+		s.server.Close()
+	})
 	return s
 }
 
@@ -122,7 +128,6 @@ func TestFindSearchGroupsAsyncAcrossPagesAndStableSelection(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseB := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseB()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/a/search", func(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +146,10 @@ func TestFindSearchGroupsAsyncAcrossPagesAndStableSelection(t *testing.T) {
 		http.Error(w, "后端故障详情-丙源", http.StatusNotFound)
 	})
 	server := httptest.NewServer(mux)
+	// Registered after Close so it runs first (defers are LIFO); otherwise a
+	// failure above would block Close forever on the still-gated 乙源 request.
 	defer server.Close()
+	defer releaseB()
 
 	h := newHarness(t, []sourceFile{
 		{"a.json", fakeSourceJSON(t, server.URL+"/a", "甲源")},
@@ -186,20 +194,23 @@ func TestFindSearchGroupsAsyncAcrossPagesAndStableSelection(t *testing.T) {
 	if f.focus != findFocusList || f.input.Focused() {
 		t.Fatalf("focus should auto-move to results: focus=%v focused=%v", f.focus, f.input.Focused())
 	}
-	if !strings.HasSuffix(f.selectedKey, "/a/book/1") {
+	// Selection is tracked by the merged book identity (title + author).
+	if f.selectedKey != bookIdentity("甲书一", "作者甲") {
 		t.Fatalf("initial selected key = %q", f.selectedKey)
 	}
 
-	// Move to the second book of 甲源; later appends from other groups must not
+	// Move to the second book of 甲源; later appends from other sources must not
 	// move the selection.
 	h.press("down")
 	selected := f.selectedKey
-	if !strings.HasSuffix(selected, "/a/book/2") {
+	if selected != bookIdentity("甲书二", "作者甲") {
 		t.Fatalf("selected key after down = %q", selected)
 	}
 	plain := h.plainView()
 	assertViewFits(t, h.view(), 120, 36)
-	for _, want := range []string{"甲源 · 找到 2 本", "乙源 · 搜索中", "丙源 · 搜索失败", "甲书一", "甲书二"} {
+	// Per-source headers are gone: one summary line reports the merge, what is
+	// still running and which sources failed.
+	for _, want := range []string{"甲书一", "甲书二", "2 条结果合并为 2 本书", "搜索中 1/3 个书源", "1 个书源失败，按 v 查看"} {
 		assertContains(t, plain, want)
 	}
 	assertContains(t, h.plainView(), "找书…")
@@ -249,7 +260,7 @@ func TestFindSearchGroupsAsyncAcrossPagesAndStableSelection(t *testing.T) {
 	f.ensureSelection()
 	rows := f.resultRows()
 	idx := f.selectedRowIndex(rows)
-	if idx < 0 || rows[idx].key != selected || !strings.HasSuffix(rows[idx].key, "/a/book/2") {
+	if idx < 0 || rows[idx].key != selected || rows[idx].key != bookIdentity("甲书二", "作者甲") {
 		t.Fatalf("selection index = %d rows=%+v", idx, rows)
 	}
 }
@@ -304,7 +315,7 @@ func TestFindSearchCancelAndNoFocusSteal(t *testing.T) {
 		}
 		plain := h.plainView()
 		assertContains(t, plain, "快书")
-		assertContains(t, plain, "慢源 · 已停止")
+		assertContains(t, plain, "1 个已停止")
 		once.Do(func() { close(release) })
 		// The late result belongs to the canceled generation and is ignored.
 		if cmd == nil {

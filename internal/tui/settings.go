@@ -348,7 +348,7 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 		title += styleDim.Render("   已保存")
 	}
 	lines := []string{title, ""}
-	fieldRows := bodyHeight - 7
+	fieldRows := bodyHeight - 8 // title, blank, blank, path footer (4), action bar
 	if fieldRows < 3 {
 		fieldRows = 3
 	}
@@ -367,6 +367,7 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 		if message := s.errors[field.key]; message != "" {
 			row += "   ! " + message
 		}
+		a.markHit(0, len(lines), width, hitTarget{kind: hitSetting, index: i})
 		if i == s.cursor {
 			lines = append(lines, fillSelected(row, true, width))
 		} else {
@@ -391,6 +392,13 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 	}
 	// Footer paths may exceed the body by one line on very small terminals;
 	// clipLines in the root view normalizes the final height.
+	lines = append(lines, a.renderBar([]barButton{
+		{label: "编辑 / 切换", hint: "Enter", action: "enter", primary: true},
+		{label: "保存", hint: "s", action: "s"},
+		{label: "恢复默认", hint: "R", action: "R"},
+		{label: "书源目录", hint: "o", action: "o"},
+		{label: "返回", hint: "Esc", action: "esc"},
+	}, len(lines), width))
 	return clipLines(lines, width, bodyHeight)
 }
 

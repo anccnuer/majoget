@@ -171,11 +171,56 @@ func (a *App) overlayRows() int {
 	return rows
 }
 
-func (a *App) viewOverlay() []string {
+// dialogButton renders a clickable action inside a dialog.
+type dialogButton struct {
+	label   string
+	hint    string
+	kind    hitKind
+	primary bool
+}
+
+// renderDialogButtons draws the button row of a dialog and records its hit
+// zones. Coordinates are relative to the dialog content area.
+func renderDialogButtons(a *App, buttons []dialogButton, row, width int) string {
+	var out strings.Builder
+	x := 0
+	for _, button := range buttons {
+		text := button.label
+		if button.hint != "" {
+			text = button.hint + " " + button.label
+		}
+		cell := "[" + text + "]"
+		w := displayWidth(cell)
+		separator := ""
+		if out.Len() > 0 {
+			separator = "  "
+		}
+		if x+displayWidth(separator)+w > width {
+			break
+		}
+		if separator != "" {
+			out.WriteString(separator)
+			x += displayWidth(separator)
+		}
+		style := styleBtn
+		if button.primary {
+			style = styleBtnPrimary
+		}
+		out.WriteString(style.Render(cell))
+		a.markHit(x, row, w, hitTarget{kind: button.kind})
+		x += w
+	}
+	return out.String()
+}
+
+// viewOverlay renders the dialog box, centres it in the body area, and returns
+// the body lines plus the origin of the dialog content so hit zones line up.
+func (a *App) viewOverlay() ([]string, int, int) {
 	o := a.overlay
 	bodyHeight := a.bodyHeight()
+	bodyWidth := a.maxWidth() - 1
 	if o == nil {
-		return make([]string, bodyHeight)
+		return make([]string, bodyHeight), 0, 1
 	}
 	width := a.width - 4
 	if width > 90 {
@@ -209,6 +254,10 @@ func (a *App) viewOverlay() []string {
 		for _, line := range wrapPlain(strings.Join(o.lines, "\n"), inner) {
 			content = append(content, line)
 		}
+		content = append(content, "", renderDialogButtons(a, []dialogButton{
+			{label: "确认", hint: "Enter", kind: hitDialogConfirm, primary: true},
+			{label: "取消", hint: "Esc", kind: hitDialogCancel},
+		}, len(content), inner))
 	case overlayChoice:
 		content = append(content, styleHead.Render(truncate(o.title, inner)))
 		for _, line := range wrapPlain(strings.Join(o.lines, "\n"), inner) {
@@ -218,7 +267,7 @@ func (a *App) viewOverlay() []string {
 			content = append(content, "")
 		}
 		titleRows := len(content)
-		visibleChoices := maxRows - titleRows
+		visibleChoices := maxRows - titleRows - 1 // reserve the button row
 		if visibleChoices < 1 {
 			visibleChoices = 1
 		}
@@ -232,11 +281,16 @@ func (a *App) viewOverlay() []string {
 			} else {
 				line = "  " + truncate(line, inner-2)
 			}
+			a.markHit(0, len(content), inner, hitTarget{kind: hitChoice, index: i})
 			content = append(content, line)
 		}
 		if start > 0 || end < len(o.choices) {
-			content = append(content, styleDim.Render(truncate("… 还有更多选项，↑↓ 查看", inner)))
+			content = append(content, styleDim.Render(truncate("… 还有更多选项，↑↓ 滚动", inner)))
 		}
+		content = append(content, "", renderDialogButtons(a, []dialogButton{
+			{label: "确定", hint: "Enter", kind: hitDialogConfirm, primary: true},
+			{label: "取消", hint: "Esc", kind: hitDialogCancel},
+		}, len(content), inner))
 	case overlayDetail:
 		content = append(content, styleHead.Render(truncate(o.title, inner)), "")
 		var wrapped []string
@@ -265,16 +319,42 @@ func (a *App) viewOverlay() []string {
 		}
 		content = append(content, wrapped[o.scroll:end]...)
 		if len(wrapped) > bodyRows {
-			pos := fmt.Sprintf("… 第 %d-%d 行 / 共 %d 行，PgUp/PgDn 滚动", o.scroll+1, end, len(wrapped))
+			pos := fmt.Sprintf("… 第 %d-%d 行 / 共 %d 行，滚轮或 PgUp/PgDn 滚动", o.scroll+1, end, len(wrapped))
 			content = append(content, styleDim.Render(truncate(pos, inner)))
 		}
 	case overlayDownload:
-		content = append(content, a.find.sheetLines(inner)...)
+		content = append(content, a.find.sheetLines(a, inner)...)
 	}
 	if len(content) > maxRows {
 		content = content[:maxRows]
 	}
 	box := styleBox.Render(strings.Join(content, "\n"))
-	lines := strings.Split(box, "\n")
-	return clipLines(lines, a.maxWidth()-1, bodyHeight)
+	boxLines := strings.Split(box, "\n")
+	boxWidth := 0
+	for _, line := range boxLines {
+		if w := displayWidth(line); w > boxWidth {
+			boxWidth = w
+		}
+	}
+	offsetX := (bodyWidth - boxWidth) / 2
+	if offsetX < 0 {
+		offsetX = 0
+	}
+	offsetY := (bodyHeight - len(boxLines)) / 2
+	if offsetY < 0 {
+		offsetY = 0
+	}
+	lines := make([]string, 0, bodyHeight)
+	for i := 0; i < bodyHeight; i++ {
+		index := i - offsetY
+		if index < 0 || index >= len(boxLines) {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, strings.Repeat(" ", offsetX)+boxLines[index])
+	}
+	// content row 0 sits below the top border; column 0 is inside the border
+	// and the one-cell horizontal padding. The body itself starts at screen row
+	// 1 (the header takes row 0), so vertical offsets carry that extra row.
+	return lines, offsetX + 2, offsetY + 2
 }

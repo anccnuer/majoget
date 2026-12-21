@@ -41,6 +41,14 @@ func run(sourceOverride string) error {
 	if loadErr != nil {
 		fmt.Fprintln(os.Stderr, "配置文件读取失败，已使用默认设置:", loadErr)
 	}
+	// Best effort: make the default export directory (beside the executable)
+	// visible before the first download. Export itself retries and reports any
+	// real failure, so a read-only location is not fatal here.
+	if dir := settings.OutputDir; dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "无法创建输出目录 %s: %v\n", dir, err)
+		}
+	}
 	sourceDir, err := source.ResolveDir(sourceOverride)
 	if err != nil {
 		return fmt.Errorf("无法确定书源目录: %w", err)
@@ -65,7 +73,9 @@ func run(sourceOverride string) error {
 	if err != nil {
 		return err
 	}
-	program := tea.NewProgram(model, tea.WithAltScreen())
+	// Cell-motion mouse reporting powers clickable tabs, rows and dialog
+	// buttons; wheel events scroll lists and dialogs.
+	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := program.Run(); err != nil {
 		return err
 	}

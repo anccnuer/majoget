@@ -28,6 +28,11 @@ var (
 	styleLabel      = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
 	styleBox        = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("244")).Padding(0, 1)
 	styleBadge      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	// Clickable shortcut buttons. They show the key that does the same thing,
+	// so the mouse doubles as a legend for the keyboard.
+	styleBtn        = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	styleBtnPrimary = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("117"))
+	styleHelp       = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 )
 
 func truncate(s string, width int) string {

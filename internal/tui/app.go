@@ -28,6 +28,19 @@ type notice struct {
 	text string
 }
 
+// noticeTTL keeps transient feedback from piling up: a stale "saved" or error
+// line is worse than no line at all. Errors stay longer because they may need
+// to be read carefully.
+func (n notice) ttl() time.Duration {
+	switch n.kind {
+	case "err":
+		return 20 * time.Second
+	case "warn":
+		return 12 * time.Second
+	}
+	return 8 * time.Second
+}
+
 type tickMsg time.Time
 
 // App is the root Bubble Tea model: four stable sections, one overlay at a
@@ -50,6 +63,13 @@ type App struct {
 	tasks   []store.Task
 	overlay *overlay
 	notice  notice
+	// noticeAt timestamps the notice so the tick can expire it.
+	noticeAt time.Time
+
+	// hits is the clickable map produced by the last View(); views record
+	// rectangles into pendingHits, which View translates into screen space.
+	hits        []hitRect
+	pendingHits []hitRect
 
 	find      findModel
 	downloads downloadsModel
@@ -108,6 +128,16 @@ func (a *App) refreshTasks() {
 
 func (a *App) setNotice(kind, text string) {
 	a.notice = notice{kind: kind, text: text}
+	a.noticeAt = time.Now()
+}
+
+func (a *App) expireNotice(now time.Time) {
+	if a.notice.text == "" {
+		return
+	}
+	if now.Sub(a.noticeAt) > a.notice.ttl() {
+		a.notice = notice{}
+	}
 }
 
 func (a *App) activeTaskCount() int {
@@ -157,7 +187,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case tickMsg:
 		a.refreshTasks()
+		a.expireNotice(time.Time(msg))
 		return a, tickCmd()
+	case tea.MouseMsg:
+		return a, a.handleMouse(msg)
 	case searchDoneMsg:
 		return a, a.onSearchDone(msg)
 	case tocLoadedMsg:
@@ -299,12 +332,23 @@ func (a *App) headerLine(width int) string {
 		}
 		return styleNav
 	}
+	// Tabs are clickable. While a dialog is open the header deliberately has no
+	// live targets, so a stray click cannot change pages behind the dialog.
+	clickable := a.overlay == nil
 	fullParts := []string{styleTitle.Render("Legado 下载器")}
 	for _, item := range items {
 		fullParts = append(fullParts, styleFor(item.sec).Render(" "+item.label+" "))
 	}
 	full := strings.Join(fullParts, " ")
 	if displayWidth(full) <= width {
+		if clickable {
+			x := displayWidth(fullParts[0]) + 1
+			for i, item := range items {
+				cell := fullParts[i+1]
+				a.markHitAbs(x, 0, displayWidth(cell), hitTarget{kind: hitNav, index: int(item.sec)})
+				x += displayWidth(cell) + 1
+			}
+		}
 		return full
 	}
 	// Drop the title and extra spacing when the window is narrow so all four
@@ -312,6 +356,14 @@ func (a *App) headerLine(width int) string {
 	compactParts := make([]string, 0, len(items))
 	for _, item := range items {
 		compactParts = append(compactParts, styleFor(item.sec).Render(item.label))
+	}
+	if clickable {
+		x := 0
+		for i, item := range items {
+			cell := compactParts[i]
+			a.markHitAbs(x, 0, displayWidth(cell), hitTarget{kind: hitNav, index: int(item.sec)})
+			x += displayWidth(cell) + 1
+		}
 	}
 	return strings.Join(compactParts, " ")
 }
@@ -359,6 +411,7 @@ func (a *App) footerLine(width int) string {
 
 func (a *App) View() string {
 	width := a.maxWidth()
+	a.resetHits()
 	if a.width > 0 && (a.width < minTerminalWidth || a.height < minTerminalHeight) {
 		return strings.Join([]string{
 			"终端窗口过小",
@@ -366,9 +419,11 @@ func (a *App) View() string {
 		}, "\n")
 	}
 	bodyHeight := a.bodyHeight()
+	header := truncate(a.headerLine(width-1), width-1)
 	var body []string
+	baseX, baseY := 0, 1
 	if a.overlay != nil {
-		body = a.viewOverlay()
+		body, baseX, baseY = a.viewOverlay()
 	} else {
 		switch a.section {
 		case secFind:
@@ -381,8 +436,9 @@ func (a *App) View() string {
 			body = a.settings.view(a, width-1, bodyHeight)
 		}
 	}
+	a.finishHits(baseX, baseY)
 	lines := make([]string, 0, bodyHeight+3)
-	lines = append(lines, truncate(a.headerLine(width-1), width-1))
+	lines = append(lines, header)
 	lines = append(lines, clipLines(body, width-1, bodyHeight)...)
 	lines = append(lines, truncate(a.statusLine(width), width-1))
 	lines = append(lines, a.footerLine(width))
