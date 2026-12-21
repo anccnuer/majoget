@@ -9,9 +9,11 @@
 需要 Go 1.26.4 或兼容版本（`go.mod` 以当前工具链为准）。在项目目录执行：
 
 ```powershell
-go build -o legado-tui.exe ./cmd/legado-tui
-go build -o legado-cli.exe ./cmd/legado-cli
+go build -ldflags "-s -w" -o legado-tui.exe ./cmd/legado-tui
+go build -ldflags "-s -w" -o legado-cli.exe ./cmd/legado-cli
 ```
+
+`-ldflags "-s -w"` 去掉符号表和 DWARF 调试信息，可执行文件从约 32 MiB 降到约 22 MiB，功能与 `panic` 栈信息不变（函数名和行号仍来自运行时的 `pclntab`）。只有需要 Delve 逐行调试或看变量时才临时去掉这个参数重新构建。
 
 1. 把书源 JSON 文件放进 `legado-tui.exe` 同目录的 `source` 文件夹（程序首次运行也会自动创建它）。每个文件可以是单个书源对象或书源数组，使用 UTF-8 编码。
 2. 运行 `.\legado-tui.exe`。
