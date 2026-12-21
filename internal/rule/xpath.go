@@ -1,7 +1,9 @@
 package rule
 
 import (
+	"encoding/xml"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -17,9 +19,37 @@ func evalXPath(expr string, input any, ctx *Context) (any, error) {
 	if expr == "" {
 		return nil, nil
 	}
-	roots, err := htmlRoots(input, ctx)
-	if err != nil {
-		return nil, err
+	var roots []*dom.Node
+	var err error
+	if text, ok := input.(string); ok && strings.HasPrefix(strings.TrimSpace(text), "<?xml") {
+		base := ""
+		if ctx != nil {
+			base = ctx.Redirect
+			if base == "" {
+				base = ctx.BaseURL
+			}
+		}
+		root, parseErr := parseXMLDocument(text, base)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		roots = []*dom.Node{root}
+	} else {
+		if text, ok := input.(string); ok {
+			trimmed := strings.TrimSpace(text)
+			// Legado wraps table fragments the same way browser parsers do.
+			if strings.HasSuffix(trimmed, "</td>") || strings.HasSuffix(trimmed, "</th>") {
+				input = "<table><tbody><tr>" + trimmed + "</tr></tbody></table>"
+			} else if strings.HasSuffix(trimmed, "</tr>") {
+				input = "<table><tbody>" + trimmed + "</tbody></table>"
+			} else if strings.HasSuffix(trimmed, "</tbody>") || strings.HasSuffix(trimmed, "</thead>") || strings.HasSuffix(trimmed, "</tfoot>") {
+				input = "<table>" + trimmed + "</table>"
+			}
+		}
+		roots, err = htmlRoots(input, ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(roots) == 0 {
 		return nil, nil
@@ -83,4 +113,46 @@ func evalXPath(expr string, input any, ctx *Context) (any, error) {
 		return out, nil
 	}
 	return values, nil
+}
+
+func parseXMLDocument(content, base string) (*dom.Node, error) {
+	decoder := xml.NewDecoder(strings.NewReader(content))
+	decoder.Strict = false
+	root := &html.Node{Type: html.DocumentNode}
+	stack := []*html.Node{root}
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("XML 解析失败: %w", err)
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			node := &html.Node{Type: html.ElementNode, Data: t.Name.Local}
+			for _, attr := range t.Attr {
+				name := attr.Name.Local
+				if attr.Name.Space != "" && attr.Name.Space != "xmlns" {
+					name = attr.Name.Space + ":" + attr.Name.Local
+				}
+				node.Attr = append(node.Attr, html.Attribute{Key: name, Val: attr.Value})
+			}
+			parent := stack[len(stack)-1]
+			parent.AppendChild(node)
+			stack = append(stack, node)
+		case xml.EndElement:
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+		case xml.CharData:
+			if len(stack) > 0 {
+				text := string(t)
+				if strings.TrimSpace(text) != "" {
+					stack[len(stack)-1].AppendChild(&html.Node{Type: html.TextNode, Data: text})
+				}
+			}
+		}
+	}
+	return &dom.Node{N: root, Base: base}, nil
 }

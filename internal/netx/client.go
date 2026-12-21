@@ -31,13 +31,15 @@ type Config struct {
 }
 
 type Request struct {
-	URL      string
-	Method   string
-	Body     string
-	Headers  map[string]string
-	Charset  string
-	Retry    int
-	MaxBytes int64
+	URL             string
+	Method          string
+	Body            string
+	Headers         map[string]string
+	Charset         string
+	Retry           int
+	MaxBytes        int64
+	Timeout         time.Duration
+	FollowRedirects *bool
 }
 
 type Response struct {
@@ -247,11 +249,29 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 		headers.Set("User-Agent", c.userAgent)
 	}
 	if req.Body != "" && headers.Get("Content-Type") == "" {
-		headers.Set("Content-Type", "application/x-www-form-urlencoded")
+		trimmed := strings.TrimSpace(req.Body)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			headers.Set("Content-Type", "application/json; charset=UTF-8")
+		} else {
+			headers.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
 	}
 	request.Header = headers
 
-	httpResponse, err := c.httpClient.Do(request)
+	httpClient := *c.httpClient
+	if req.Timeout > 0 {
+		httpClient.Timeout = req.Timeout
+	}
+	if req.FollowRedirects != nil {
+		if !*req.FollowRedirects {
+			httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		} else {
+			httpClient.CheckRedirect = nil
+		}
+	}
+	httpResponse, err := httpClient.Do(request)
 	if err != nil {
 		return nil, 0, fmt.Errorf("请求 %s 失败: %w", req.URL, err)
 	}
@@ -273,7 +293,9 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 	if httpResponse.Request != nil && httpResponse.Request.URL != nil {
 		finalURL = httpResponse.Request.URL.String()
 	}
-	if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
+	allowRedirectResponse := req.FollowRedirects != nil && !*req.FollowRedirects &&
+		httpResponse.StatusCode >= 300 && httpResponse.StatusCode < 400
+	if (httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300) && !allowRedirectResponse {
 		retryAfter := parseRetryAfter(httpResponse.Header.Get("Retry-After"))
 		body := string(raw)
 		if len(body) > 4096 {
@@ -299,6 +321,9 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 func toHeader(values map[string]string) http.Header {
 	header := make(http.Header, len(values))
 	for key, value := range values {
+		if strings.EqualFold(strings.TrimSpace(key), "proxy") {
+			continue
+		}
 		header.Set(key, value)
 	}
 	return header

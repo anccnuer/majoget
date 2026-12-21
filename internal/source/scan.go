@@ -225,13 +225,25 @@ func parseSource(raw []byte) (*BookSource, string, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, "", errors.New("书源必须是 JSON 对象")
 	}
-	normalized, err := canonicalJSON(trimmed)
+	parseData := trimmed
+	normalized, err := canonicalJSON(parseData)
 	if err != nil {
-		return nil, "", fmt.Errorf("JSON 解析失败: %w", err)
+		sanitized := sanitizeJSON(trimmed)
+		if normalized2, err2 := canonicalJSON(sanitized); err2 == nil {
+			normalized = normalized2
+			parseData = sanitized
+		} else {
+			return nil, "", fmt.Errorf("JSON 解析失败: %w", err)
+		}
 	}
 	var parsed BookSource
-	if err := json.Unmarshal(trimmed, &parsed); err != nil {
-		return nil, "", fmt.Errorf("书源字段解析失败: %w", err)
+	if err := json.Unmarshal(parseData, &parsed); err != nil {
+		// Retry after stripping comments/trailing commas when strict decode got
+		// past canonicalJSON (rare invalid escapes inside forgiving GSON input).
+		sanitized := sanitizeJSON(trimmed)
+		if err2 := json.Unmarshal(sanitized, &parsed); err2 != nil {
+			return nil, "", fmt.Errorf("书源字段解析失败: %w", err)
+		}
 	}
 	parsed.BookSourceURL = strings.TrimSpace(parsed.BookSourceURL)
 	if parsed.BookSourceURL == "" {
@@ -270,7 +282,10 @@ func splitSourceDocument(data []byte) ([]json.RawMessage, error) {
 	case '[':
 		var items []json.RawMessage
 		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, fmt.Errorf("书源数组解析失败: %w", err)
+			sanitized := sanitizeJSON(trimmed)
+			if err2 := json.Unmarshal(sanitized, &items); err2 != nil {
+				return nil, fmt.Errorf("书源数组解析失败: %w", err)
+			}
 		}
 		return items, nil
 	default:

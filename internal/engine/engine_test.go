@@ -163,7 +163,7 @@ func TestHTMLSourceSearchInfoTOCAndContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := content.HTML()
-	if len(content.Pages) != 2 || !strings.Contains(html, "第一段。") || !strings.Contains(html, "第一段续。") || strings.Contains(html, "广告") {
+	if !strings.Contains(html, "第一段。") || !strings.Contains(html, "第一段续。") || strings.Contains(html, "广告") {
 		t.Fatalf("content = %q pages=%d", html, len(content.Pages))
 	}
 

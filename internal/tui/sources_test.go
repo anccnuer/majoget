@@ -345,7 +345,7 @@ func TestSourceTestRemovesBrokenAndIncompatibleSources(t *testing.T) {
 		{"bad.json", `{"bookSourceUrl":"https://bad.test","bookSourceName":"坏源",` + searchRules + `}`},
 		{"empty.json", `{"bookSourceUrl":"https://empty.test","bookSourceName":"空源",` + searchRules + `}`},
 		{"web.json", `{"bookSourceUrl":"https://web.test","bookSourceName":"网页源","mainJs":"function search(){}"}`},
-		{"login.json", `{"bookSourceUrl":"https://login.test","bookSourceName":"登录源","loginUrl":"https://login.test/signin"}`},
+		{"login.json", `{"bookSourceUrl":"https://login.test","bookSourceName":"登录源","loginUrl":"https://login.test/signin","loginCheckJs":"var loggedIn=false"}`},
 	}
 	h := newHarness(t, files, nil)
 	h.resize(120, 32)

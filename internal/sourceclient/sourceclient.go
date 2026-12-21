@@ -36,6 +36,7 @@ func Open(src *source.BookSource, st *store.Store, settings config.Settings) (*B
 	}
 	session := engine.NewSession(src, client, rule.New())
 	session.SetVariable(state.Variable)
+	session.SetSourceKV(state.SourceKV)
 	return &Bundle{Session: session, Client: client, store: st}, nil
 }
 
@@ -46,6 +47,7 @@ func (b *Bundle) Persist() {
 	}
 	_ = b.store.SaveCookies(b.Session.Source.BookSourceURL, b.Client.Jar().Records())
 	_ = b.store.SaveVariable(b.Session.Source.BookSourceURL, b.Session.Variable())
+	_ = b.store.SaveSourceKV(b.Session.Source.BookSourceURL, b.Session.SourceKV())
 }
 
 func (b *Bundle) Close() {

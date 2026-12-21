@@ -152,7 +152,7 @@ func TestScriptRulesAndPostReplacement(t *testing.T) {
 
 func TestScriptFailuresAreClassified(t *testing.T) {
 	engine := New()
-	_, err := engine.String(`@js:java.ajaxAll('x')`, "", &Context{})
+	_, err := engine.String(`@js:java.webView('x')`, "", &Context{})
 	var unsupported *UnsupportedError
 	if !errors.As(err, &unsupported) {
 		t.Fatalf("missing API error = %v, want UnsupportedError", err)
@@ -219,5 +219,59 @@ func TestEncodeKeyUsesCharset(t *testing.T) {
 	}
 	if got := EncodeKey("a b", "", true); got != "a+b" {
 		t.Fatalf("form = %q", got)
+	}
+}
+
+func TestURLEncodingScriptsAndJSONDetection(t *testing.T) {
+	engine := New()
+	// Static Chinese form values must be encoded with the declared charset.
+	ctx := &Context{BaseURL: "https://example.com/", Key: "斗破", Page: 1}
+	spec, err := engine.BuildURL(`/search,{"method":"POST","body":"submit=搜索&k={{key}}","charset":"gbk"}`, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBody := "submit=" + EncodeKey("搜索", "gbk", true) + "&k=" + EncodeKey("斗破", "gbk", true)
+	if spec.Method != "POST" || spec.Body != wantBody {
+		t.Fatalf("post body = %q want %q spec=%+v", spec.Body, wantBody, spec)
+	}
+
+	// JSON bodies are not form-encoded and get a JSON content type.
+	jsonSpec, err := engine.BuildURL(`/api,{"method":"POST","body":"{\"kw\":\"{{key}}\"}"}`, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonSpec.Body != `{"kw":"斗破"}` || !strings.Contains(strings.ToLower(jsonSpec.Headers["Content-Type"]), "application/json") {
+		t.Fatalf("json post = %+v", jsonSpec)
+	}
+
+	// Inline JS + @result and page placeholders <a,b>.
+	urlCtx := &Context{BaseURL: "https://example.com/", Key: "k", Page: 2}
+	jsSpec, err := engine.BuildURL(`<js>'https://example.com/<p1,p2>/v/' + (10 + 2)</js>,{"method":"GET"}`, urlCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsSpec.URL != "https://example.com/p2/v/12" {
+		t.Fatalf("inline js url = %q", jsSpec.URL)
+	}
+
+	// bodyJs is carried to the response phase, not applied to the request.
+	bodyJSSpec, err := engine.BuildURL(`/api,{"method":"POST","body":"raw","bodyJs":"result.toUpperCase()"}`, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bodyJSSpec.Body != "raw" || bodyJSSpec.BodyJS != "result.toUpperCase()" {
+		t.Fatalf("bodyJs spec = %+v", bodyJSSpec)
+	}
+
+	// JSON content auto-detection: bare field paths evaluate as JSONPath.
+	autoJSON, err := engine.String("data.items[0].title", `{"data":{"items":[{"title":"自动JSON"}]}}`, &Context{})
+	if err != nil || autoJSON != "自动JSON" {
+		t.Fatalf("auto json = %q, %v", autoJSON, err)
+	}
+
+	// first-only ### keeps only the first matched fragment.
+	only, err := engine.String(`class.content@text##正文##X###`, sampleHTML, &Context{})
+	if err != nil || only != "X" {
+		t.Fatalf("first-only = %q, %v", only, err)
 	}
 }

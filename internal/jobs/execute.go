@@ -92,9 +92,11 @@ func (m *Manager) execute(ctx context.Context, task *store.Task, settings config
 	defer client.Close()
 	session := engine.NewSession(&src, client, rule.New())
 	session.SetVariable(state.Variable)
+	session.SetSourceKV(state.SourceKV)
 	persist := func() {
 		_ = m.store.SaveCookies(task.SourceURL, client.Jar().Records())
 		_ = m.store.SaveVariable(task.SourceURL, session.Variable())
+		_ = m.store.SaveSourceKV(task.SourceURL, session.SourceKV())
 	}
 	defer persist()
 

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
@@ -21,34 +22,54 @@ import (
 
 // URLSpec is the fully built request described by a Legado URL rule.
 type URLSpec struct {
-	URL     string
-	Method  string
-	Body    string
-	Headers map[string]string
-	Charset string
-	Retry   int
+	URL             string
+	Method          string
+	Body            string
+	Headers         map[string]string
+	Charset         string
+	Retry           int
+	Timeout         time.Duration
+	FollowRedirects *bool
+	Type            string
+	BodyJS          string
 }
 
 var (
 	urlTemplatePattern = regexp.MustCompile(`\{\{([\s\S]*?)\}\}`)
 	urlInlineJSPattern = regexp.MustCompile(`(?is)<js>([\s\S]*?)</js>|@js:([\s\S]*)`)
+	urlPagePattern     = regexp.MustCompile(`<([^<>]*)>`)
+	trailingCommaRe    = regexp.MustCompile(`,\s*([}\]])`)
+	jsonLineCommentRe  = regexp.MustCompile(`(?m)//.*$`)
+	jsonBlockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
 )
 
 var recognizedURLOptions = map[string]bool{
 	"method": true, "body": true, "headers": true, "charset": true, "retry": true,
 	"webView": true, "webJs": true, "js": true, "bodyJs": true, "type": true,
-	"timeout": true, "webViewDelayTime": true, "dnsIp": true, "proxy": true,
-	"followRedirects": true, "cookie": true, "cover": true, "image": true,
+	"timeout": true, "webViewDelayTime": true, "dnsIp": true, "resolveIp": true,
+	"proxy": true, "followRedirects": true, "cookie": true, "cover": true, "image": true,
+	"origin": true, "serverID": true,
 }
 
 // BuildURL expands templates, applies URL/body scripts, resolves against the
-// context base URL, and rejects browser-only request options.
+// context base URL, encodes query/form parameters and rejects browser-only
+// request options.
 func (e *Engine) BuildURL(raw string, ctx *Context) (URLSpec, error) {
 	if ctx == nil {
 		ctx = &Context{}
 	}
 	spec := URLSpec{Method: "GET", Headers: map[string]string{}}
-	urlText, options, hasOptions := splitURLOptions(raw)
+	urlPart, optionsRaw, hasOptions := splitURLOptionsRaw(raw)
+	var options map[string]any
+	if hasOptions {
+		parsed, ok := parseURLOptions(optionsRaw)
+		if ok {
+			options = parsed
+		} else {
+			// Not a valid option object; keep the original text as the URL.
+			urlPart, hasOptions = raw, false
+		}
+	}
 	if hasOptions {
 		if value, ok := optionValue(options, "webView"); ok && truthy(value) {
 			return spec, &UnsupportedError{Feature: "书源请求要求 webView"}
@@ -75,11 +96,30 @@ func (e *Engine) BuildURL(raw string, ctx *Context) (URLSpec, error) {
 				spec.Retry = retry
 			}
 		}
+		if value, ok := optionValue(options, "timeout"); ok {
+			spec.Timeout = parseTimeoutValue(value)
+		}
+		if value, ok := optionValue(options, "followRedirects"); ok {
+			if parsed, exists := parseOptionalBool(value); exists {
+				spec.FollowRedirects = &parsed
+			}
+		}
+		if value, ok := optionValue(options, "type"); ok && value != nil {
+			spec.Type = strings.TrimSpace(fmt.Sprint(value))
+		}
 		if value, ok := optionValue(options, "headers"); ok {
-			spec.Headers = parseOptionHeaders(value)
+			expanded, err := e.expandOptionTemplates(value, ctx)
+			if err != nil {
+				return spec, err
+			}
+			spec.Headers = parseOptionHeaders(expanded)
 		}
 		if value, ok := optionValue(options, "body"); ok && value != nil {
-			switch body := value.(type) {
+			expanded, err := e.expandOptionTemplates(value, ctx)
+			if err != nil {
+				return spec, err
+			}
+			switch body := expanded.(type) {
 			case string:
 				spec.Body = body
 			default:
@@ -90,61 +130,155 @@ func (e *Engine) BuildURL(raw string, ctx *Context) (URLSpec, error) {
 				spec.Body = string(encoded)
 			}
 		}
-	}
-
-	expandedURL, err := e.expandURLTemplate(urlText, ctx, spec.Charset)
-	if err != nil {
-		return spec, err
-	}
-	expandedURL, err = expandInlineURLJS(expandedURL, ctx)
-	if err != nil {
-		return spec, err
-	}
-	expandedURL = strings.TrimSpace(expandedURL)
-
-	bodyIsJSON := spec.Body != "" && (strings.HasPrefix(strings.TrimSpace(spec.Body), "{") ||
-		strings.HasPrefix(strings.TrimSpace(spec.Body), "[") ||
-		strings.Contains(strings.ToLower(headerValue(spec.Headers, "content-type")), "json") ||
-		strings.EqualFold(optionString(options, "type"), "json"))
-	if spec.Body != "" {
-		mode := "form"
-		if bodyIsJSON {
-			mode = "json"
+		if value, ok := optionValue(options, "bodyJs"); ok && value != nil {
+			expanded, err := e.expandOptionTemplates(value, ctx)
+			if err != nil {
+				return spec, err
+			}
+			spec.BodyJS = fmt.Sprint(expanded)
 		}
-		spec.Body, err = e.expandBodyTemplate(spec.Body, ctx, spec.Charset, mode)
+	}
+
+	// Legado runs <js>/@js: before {{...}} and pagination placeholders.
+	if strings.Contains(strings.ToLower(urlPart), "<js>") || strings.Contains(strings.ToLower(urlPart), "@js:") {
+		var err error
+		urlPart, err = e.expandInlineURLJS(urlPart, ctx)
 		if err != nil {
 			return spec, err
 		}
-		if bodyJS := optionString(options, "bodyJs"); strings.TrimSpace(bodyJS) != "" {
-			env := scriptEnv(ctx, spec.Body, spec.Body)
-			value, scriptErr := jsenv.Eval(bodyJS, env)
-			if scriptErr != nil {
-				return spec, classifyScriptError(scriptErr)
-			}
-			spec.Body = strings.Join(valueStrings(normalizeScriptResult(value)), "")
-		}
 	}
-
-	expandedURL, err = resolveURL(ctx.BaseURL, expandedURL)
+	var err error
+	urlPart, err = e.expandURLTemplateRaw(urlPart, ctx)
 	if err != nil {
 		return spec, err
 	}
-	if jsCode := optionString(options, "js"); strings.TrimSpace(jsCode) != "" {
-		env := scriptEnv(ctx, expandedURL, expandedURL)
-		value, scriptErr := jsenv.Eval(jsCode, env)
-		if scriptErr != nil {
-			return spec, classifyScriptError(scriptErr)
+	urlPart = expandPagePattern(urlPart, ctx.Page)
+	urlPart = strings.TrimSpace(urlPart)
+	if urlPart == "" {
+		return spec, fmt.Errorf("书源生成了空 URL")
+	}
+	expandedURL, err := resolveURL(ctx.BaseURL, urlPart)
+	if err != nil {
+		return spec, err
+	}
+
+	if hasOptions {
+		if value, ok := optionValue(options, "js"); ok {
+			jsCode := strings.TrimSpace(fmt.Sprint(value))
+			if jsCode != "" {
+				expanded, expandErr := e.expandURLTemplateRaw(jsCode, ctx)
+				if expandErr != nil {
+					return spec, expandErr
+				}
+				env := e.scriptEnv(ctx, expandedURL, expandedURL)
+				value, scriptErr := jsenv.Eval(expanded, env)
+				if scriptErr != nil {
+					return spec, classifyScriptError(scriptErr)
+				}
+				transformed := strings.TrimSpace(formatURLScriptValue(normalizeScriptResult(value)))
+				if transformed != "" {
+					expandedURL, err = resolveURL(ctx.BaseURL, transformed)
+					if err != nil {
+						return spec, err
+					}
+				}
+			}
 		}
-		transformed := strings.TrimSpace(strings.Join(valueStrings(normalizeScriptResult(value)), ""))
-		if transformed != "" {
-			expandedURL, err = resolveURL(ctx.BaseURL, transformed)
-			if err != nil {
-				return spec, err
+	}
+
+	// Query encoding is applied to the whole query like Legado analyzeQuery.
+	expandedURL, err = encodeURLQuery(expandedURL, spec.Charset)
+	if err != nil {
+		return spec, err
+	}
+
+	if spec.Body != "" {
+		trimmedBody := strings.TrimSpace(spec.Body)
+		bodyIsJSON := (strings.HasPrefix(trimmedBody, "{") && strings.HasSuffix(trimmedBody, "}")) ||
+			(strings.HasPrefix(trimmedBody, "[") && strings.HasSuffix(trimmedBody, "]")) ||
+			strings.Contains(strings.ToLower(headerValue(spec.Headers, "content-type")), "json")
+		bodyIsXML := strings.HasPrefix(trimmedBody, "<") && strings.HasSuffix(trimmedBody, ">")
+		if spec.Method == "POST" || spec.Method == "PUT" || spec.Method == "PATCH" {
+			if !bodyIsJSON && !bodyIsXML {
+				spec.Body = encodeFormBody(spec.Body, spec.Charset)
+			}
+			if headerValue(spec.Headers, "content-type") == "" {
+				switch {
+				case bodyIsJSON:
+					spec.Headers["Content-Type"] = "application/json; charset=UTF-8"
+				case bodyIsXML:
+					spec.Headers["Content-Type"] = "application/xml; charset=UTF-8"
+				}
 			}
 		}
 	}
 	spec.URL = expandedURL
 	return spec, nil
+}
+
+func parseTimeoutValue(value any) time.Duration {
+	ms := int64(0)
+	switch v := value.(type) {
+	case float64:
+		ms = int64(v)
+	case int:
+		ms = int64(v)
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			ms = parsed
+		}
+	}
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func parseOptionalBool(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		lower := strings.ToLower(strings.TrimSpace(v))
+		switch lower {
+		case "true", "1", "yes":
+			return true, true
+		case "false", "0", "no":
+			return false, true
+		}
+	case float64:
+		return v != 0, true
+	}
+	return false, false
+}
+
+func (e *Engine) expandOptionTemplates(value any, ctx *Context) (any, error) {
+	switch v := value.(type) {
+	case string:
+		return e.expandURLTemplateRaw(v, ctx)
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			expanded, err := e.expandOptionTemplates(item, ctx)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = expanded
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			expanded, err := e.expandOptionTemplates(item, ctx)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = expanded
+		}
+		return out, nil
+	default:
+		return value, nil
+	}
 }
 
 func resolveURL(base, reference string) (string, error) {
@@ -168,50 +302,26 @@ func resolveURL(base, reference string) (string, error) {
 	return baseURL.ResolveReference(ref).String(), nil
 }
 
-func (e *Engine) expandURLTemplate(text string, ctx *Context, charset string) (string, error) {
-	return e.expandTextTemplate(text, ctx, func(key string) (string, error) {
-		return EncodeKey(key, charset, false), nil
-	})
-}
-
-func (e *Engine) expandBodyTemplate(text string, ctx *Context, charset, mode string) (string, error) {
-	return e.expandTextTemplate(text, ctx, func(key string) (string, error) {
-		if mode == "json" {
-			encoded, err := json.Marshal(key)
-			if err != nil {
-				return "", err
-			}
-			return string(encoded[1 : len(encoded)-1]), nil
-		}
-		return EncodeKey(key, charset, true), nil
-	})
-}
-
-func (e *Engine) expandTextTemplate(text string, ctx *Context, encodeKey func(string) (string, error)) (string, error) {
+func (e *Engine) expandURLTemplateRaw(text string, ctx *Context) (string, error) {
 	var firstErr error
 	out := urlTemplatePattern.ReplaceAllStringFunc(text, func(match string) string {
 		if firstErr != nil {
 			return ""
 		}
 		expr := strings.TrimSpace(match[2 : len(match)-2])
-		if expr == "key" {
-			encoded, err := encodeKey(ctx.Key)
-			if err != nil {
-				firstErr = err
-				return ""
-			}
-			return encoded
-		}
-		if expr == "page" {
+		switch expr {
+		case "key":
+			return ctx.Key
+		case "page":
 			return strconv.Itoa(ctx.Page)
 		}
-		env := scriptEnv(ctx, "", "")
+		env := e.scriptEnv(ctx, nil, nil)
 		value, err := jsenv.Eval(expr, env)
 		if err != nil {
 			firstErr = classifyScriptError(err)
 			return ""
 		}
-		return strings.Join(valueStrings(normalizeScriptResult(value)), "")
+		return formatInterpolatedValue(normalizeScriptResult(value))
 	})
 	if firstErr != nil {
 		return "", firstErr
@@ -219,35 +329,79 @@ func (e *Engine) expandTextTemplate(text string, ctx *Context, encodeKey func(st
 	return out, nil
 }
 
-func expandInlineURLJS(text string, ctx *Context) (string, error) {
+func expandPagePattern(text string, page int) string {
+	if page <= 0 {
+		page = 1
+	}
+	return urlPagePattern.ReplaceAllStringFunc(text, func(match string) string {
+		body := match[1 : len(match)-1]
+		if !strings.Contains(body, ",") {
+			return match
+		}
+		pages := strings.Split(body, ",")
+		index := page - 1
+		if index < 0 {
+			index = 0
+		}
+		if index >= len(pages) {
+			index = len(pages) - 1
+		}
+		return strings.TrimSpace(pages[index])
+	})
+}
+
+func (e *Engine) expandInlineURLJS(text string, ctx *Context) (string, error) {
 	matches := urlInlineJSPattern.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return text, nil
 	}
-	var built strings.Builder
+	result := text
 	cursor := 0
 	for _, match := range matches {
-		built.WriteString(text[cursor:match[0]])
+		if match[0] > cursor {
+			segment := strings.TrimSpace(text[cursor:match[0]])
+			if segment != "" {
+				result = strings.ReplaceAll(segment, "@result", result)
+			}
+		}
 		var script string
 		if match[2] >= 0 {
 			script = text[match[2]:match[3]]
 		} else if match[4] >= 0 {
 			script = text[match[4]:match[5]]
 		}
-		current := built.String()
-		env := scriptEnv(ctx, current, current)
+		env := e.scriptEnv(ctx, result, result)
 		value, err := jsenv.Eval(script, env)
 		if err != nil {
 			return "", classifyScriptError(err)
 		}
-		built.WriteString(strings.Join(valueStrings(normalizeScriptResult(value)), ""))
+		result = formatURLScriptValue(normalizeScriptResult(value))
 		cursor = match[1]
 	}
-	built.WriteString(text[cursor:])
-	return built.String(), nil
+	if cursor < len(text) {
+		suffix := strings.TrimSpace(text[cursor:])
+		if suffix != "" {
+			result = strings.ReplaceAll(suffix, "@result", result)
+		}
+	}
+	return result, nil
 }
 
-func splitURLOptions(raw string) (string, map[string]any, bool) {
+func formatURLScriptValue(value any) string {
+	if value == nil {
+		return ""
+	}
+	switch v := value.(type) {
+	case string:
+		return v
+	case float64:
+		return formatInterpolatedValue(v)
+	default:
+		return formatInterpolatedValue(v)
+	}
+}
+
+func splitURLOptionsRaw(raw string) (string, string, bool) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != ',' {
 			continue
@@ -259,25 +413,38 @@ func splitURLOptions(raw string) (string, map[string]any, bool) {
 		if j >= len(raw) || raw[j] != '{' {
 			continue
 		}
-		var options map[string]any
-		if err := json.Unmarshal([]byte(raw[j:]), &options); err != nil {
+		if _, ok := parseURLOptions(raw[j:]); !ok {
 			continue
 		}
-		hasRecognized := false
-		for key := range options {
-			for known := range recognizedURLOptions {
-				if strings.EqualFold(key, known) {
-					hasRecognized = true
-					break
-				}
+		return strings.TrimSpace(raw[:i]), raw[j:], true
+	}
+	return raw, "", false
+}
+
+func parseURLOptions(raw string) (map[string]any, bool) {
+	var options map[string]any
+	if err := json.Unmarshal([]byte(raw), &options); err != nil {
+		cleaned := jsonBlockCommentRe.ReplaceAllString(raw, "")
+		cleaned = jsonLineCommentRe.ReplaceAllString(cleaned, "")
+		cleaned = trailingCommaRe.ReplaceAllString(cleaned, "$1")
+		if err2 := json.Unmarshal([]byte(cleaned), &options); err2 != nil {
+			return nil, false
+		}
+	}
+	if len(options) == 0 {
+		return nil, false
+	}
+	// Keep compatibility with the previous stricter behavior: require at least
+	// one known URL option key so URLs containing a literal comma+brace are not
+	// mistaken for options.
+	for key := range options {
+		for known := range recognizedURLOptions {
+			if strings.EqualFold(key, known) {
+				return options, true
 			}
 		}
-		if !hasRecognized {
-			continue
-		}
-		return strings.TrimSpace(raw[:i]), options, true
 	}
-	return raw, nil, false
+	return nil, false
 }
 
 func optionValue(options map[string]any, key string) (any, bool) {
@@ -359,21 +526,108 @@ func headerValue(headers map[string]string, name string) string {
 	return ""
 }
 
-// EncodeKey percent-encodes the search key using the charset declared by the
-// source. Legado sources written for GBK/Big5 sites rely on this.
-func EncodeKey(key, charset string, form bool) string {
+func encodeURLQuery(rawURL, charset string) (string, error) {
+	pos := strings.IndexByte(rawURL, '?')
+	if pos < 0 {
+		return rawURL, nil
+	}
+	base := rawURL[:pos]
+	rest := rawURL[pos+1:]
+	fragment := ""
+	if idx := strings.IndexByte(rest, '#'); idx >= 0 {
+		fragment = rest[idx:]
+		rest = rest[:idx]
+	}
+	if strings.TrimSpace(rest) == "" {
+		return rawURL, nil
+	}
+	encoded := encodeQueryParams(rest, charset)
+	return base + "?" + encoded + fragment, nil
+}
+
+// encodeQueryParams encodes a query string while preserving the RFC3986
+// reserved delimiters that separate parameters. Spaces become %20.
+func encodeQueryParams(query, charset string) string {
+	if strings.EqualFold(strings.TrimSpace(charset), "escape") {
+		return query
+	}
+	if looksEncodedQuery(query) {
+		return query
+	}
+	return percentEncode(query, charset, false, "!$%&()*+,/:;=?@[]")
+}
+
+func encodeFormBody(body, charset string) string {
+	if strings.EqualFold(strings.TrimSpace(charset), "escape") {
+		return body
+	}
+	if body == "" {
+		return body
+	}
+	parts := strings.Split(body, "&")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			out = append(out, "")
+			continue
+		}
+		key, value, hasEq := strings.Cut(part, "=")
+		encodedKey := encodeFormComponent(key, charset)
+		if !hasEq {
+			out = append(out, encodedKey)
+			continue
+		}
+		out = append(out, encodedKey+"="+encodeFormComponent(value, charset))
+	}
+	return strings.Join(out, "&")
+}
+
+func encodeFormComponent(value, charset string) string {
+	if looksEncodedComponent(value) {
+		return value
+	}
+	return percentEncode(value, charset, true, "-_.*")
+}
+
+func looksEncodedQuery(query string) bool {
+	for _, r := range query {
+		if r > 127 || r == ' ' || r == '"' || r == '<' || r == '>' || r == '#' || r == '{' || r == '}' || r == '|' || r == '\\' || r == '^' || r == '`' || r == '\n' || r == '\r' || r == '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func looksEncodedComponent(value string) bool {
+	if !strings.Contains(value, "%") {
+		return false
+	}
+	for _, r := range value {
+		if r > 127 || r == ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+// percentEncode encodes non-safe bytes using the requested charset. Reserved
+// characters listed in safe are emitted unchanged.
+func percentEncode(text, charset string, form bool, safe string) string {
 	enc := encoderFor(charset)
-	encodedBytes := []byte(key)
+	raw := []byte(text)
 	if enc != nil {
-		if converted, err := enc.NewEncoder().Bytes([]byte(key)); err == nil {
-			encodedBytes = converted
+		if converted, err := enc.NewEncoder().Bytes([]byte(text)); err == nil {
+			raw = converted
 		}
 	}
 	const upperHex = "0123456789ABCDEF"
 	var b strings.Builder
-	for _, c := range encodedBytes {
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.' || c == '~' {
+	for _, c := range raw {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		if strings.IndexByte(safe, c) >= 0 {
 			b.WriteByte(c)
 			continue
 		}
@@ -386,6 +640,16 @@ func EncodeKey(key, charset string, form bool) string {
 		b.WriteByte(upperHex[c&0x0f])
 	}
 	return b.String()
+}
+
+// EncodeKey percent-encodes text using the charset declared by the source.
+// Kept for backward compatibility with callers/tests.
+func EncodeKey(key, charset string, form bool) string {
+	safe := "-_.~"
+	if form {
+		safe = "-_.*"
+	}
+	return percentEncode(key, charset, form, safe)
 }
 
 func encoderFor(charset string) encoding.Encoding {

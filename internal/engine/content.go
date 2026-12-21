@@ -20,7 +20,15 @@ var imgTagPattern = regexp.MustCompile(`(?i)<img\b`)
 func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter, nextChapterURL string) (Content, error) {
 	contentRule := s.Source.RuleContent
 	if contentRule == nil || strings.TrimSpace(contentRule.Content) == "" {
+		if contentRule != nil && strings.TrimSpace(contentRule.ContentBatch) != "" {
+			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, chapter.URL,
+				&rule.UnsupportedError{Feature: "批量正文规则 contentBatch"})
+		}
 		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, chapter.URL, errors.New("书源未配置正文规则"))
+	}
+	if strings.TrimSpace(contentRule.ImageDecode) != "" {
+		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, chapter.URL,
+			&rule.UnsupportedError{Feature: "图片解码规则 imageDecode"})
 	}
 	if strings.TrimSpace(contentRule.WebJS) != "" {
 		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, chapter.URL,
@@ -33,102 +41,209 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, chapter.URL, fmt.Errorf("章节地址不是 HTTP(S): %s", chapter.URL))
 	}
 
-	firstResponse, firstCtx, err := s.fetch(ctx, chapter.URL, chapter.URL, "", 1)
+	bookVars := s.bookVarsFor(book)
+	chapterVars := s.chapterVarsFor(book.BookURL, chapter.URL, chapter)
+	prepare := func(rc *rule.Context) {
+		rc.Vars.Book = bookVars
+		rc.Vars.Chapter = chapterVars
+		rc.Book = s.bookObjectMap(book, bookVars)
+		rc.Chapter = s.chapterObjectMap(book, chapter, chapterVars)
+		rc.NextChapterURL = nextChapterURL
+	}
+
+	firstResponse, firstCtx, err := s.fetchPrepared(ctx, chapter.URL, chapter.URL, "", 1, prepare)
 	if err != nil {
 		return Content{}, wrapFetchError(StageContent, s.Source.BookSourceURL, chapter.URL, chapter.URL, err)
 	}
-	prepareContentContext(firstCtx, book, chapter, firstResponse.Body)
+	firstRequestedURL := firstCtx.BaseURL
+	firstFinalURL := firstResponse.URL
+	s.prepareContentContext(firstCtx, book, chapter, firstResponse.Body, firstRequestedURL, firstFinalURL, nextChapterURL, bookVars, chapterVars)
 
-	firstFragment, titleOverride, err := s.extractContent(firstResponse.Body, firstResponse.URL, firstCtx, chapter.URL)
+	firstFragment, titleOverride, err := s.extractContent(firstResponse.Body, firstRequestedURL, firstFinalURL, firstCtx, chapter.URL)
 	if err != nil {
 		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstResponse.URL, err)
 	}
 	result := Content{
-		Pages: []ContentPage{{HTML: firstFragment, BaseURL: firstResponse.URL}},
-		Title: titleOverride, URL: firstResponse.URL,
+		Pages: []ContentPage{{HTML: firstFragment, BaseURL: firstFinalURL}},
+		Title: titleOverride, URL: firstFinalURL,
 	}
 	firstBody := firstResponse.Body
 	firstPageCtx := firstCtx
-	firstPageURL := firstResponse.URL
+	firstPageURL := firstFinalURL
+	_ = firstPageURL
 
 	currentBody := firstResponse.Body
 	currentCtx := firstCtx
-	currentURL := firstResponse.URL
+	currentURL := firstFinalURL
+	currentRequestedURL := firstRequestedURL
 	stopNext := canonicalPageURL(nextChapterURL)
-	visited := map[string]bool{canonicalPageURL(chapter.URL): true, canonicalPageURL(firstResponse.URL): true}
+	visited := map[string]bool{
+		canonicalPageURL(chapter.URL):       true,
+		canonicalPageURL(firstRequestedURL): true,
+		canonicalPageURL(firstFinalURL):     true,
+	}
 
 	nextRule := strings.TrimSpace(contentRule.NextContentURL)
-	pagesFetched := 1
-	for nextRule != "" {
-		if err := ctx.Err(); err != nil {
-			return Content{}, err
+	resolveNextURLs := func(body string, rc *rule.Context, requestedURL, finalURL string) ([]string, error) {
+		if nextRule == "" {
+			return nil, nil
 		}
-		values, nextErr := s.Rules.Strings(nextRule, currentBody, currentCtx)
+		values, nextErr := s.Rules.Strings(nextRule, body, rc)
 		if nextErr != nil {
-			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, currentURL, fmt.Errorf("下一页正文规则: %w", nextErr))
+			return nil, nextErr
 		}
-		nextURL := ""
+		var out []string
+		seen := map[string]bool{}
+		base := rc.Redirect
+		if base == "" {
+			base = finalURL
+		}
 		for _, value := range values {
-			resolved := resolveReference(currentURL, value)
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			resolved := resolveReference(base, value)
 			if resolved == "" || !isHTTPURL(resolved) {
 				continue
 			}
 			key := canonicalPageURL(resolved)
-			if visited[key] || (stopNext != "" && key == stopNext) {
+			if visited[key] || seen[key] {
 				continue
 			}
-			nextURL = resolved
-			break
+			if stopNext != "" && key == stopNext {
+				continue
+			}
+			seen[key] = true
+			out = append(out, resolved)
 		}
-		if nextURL == "" {
-			break
+		_ = requestedURL
+		return out, nil
+	}
+
+	firstNext, err := resolveNextURLs(currentBody, currentCtx, currentRequestedURL, currentURL)
+	if err != nil {
+		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, currentURL, fmt.Errorf("下一页正文规则: %w", err))
+	}
+
+	pagesFetched := 1
+	if len(firstNext) > 1 {
+		// Multi-URL pagination is fetched concurrently by Legado without
+		// recursively requesting next pages of those responses.
+		for _, nextURL := range firstNext {
+			if err := ctx.Err(); err != nil {
+				return Content{}, err
+			}
+			if pagesFetched >= maxContentPages {
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, nextURL,
+					fmt.Errorf("本章正文分页超过 %d 页上限，已停止以避免不完整正文", maxContentPages))
+			}
+			nextResponse, nextCtx, fetchErr := s.fetchPrepared(ctx, nextURL, nextURL, "", pagesFetched+1, prepare)
+			if fetchErr != nil {
+				return Content{}, wrapFetchError(StageContent, s.Source.BookSourceURL, nextURL, nextURL, fetchErr)
+			}
+			requestedURL := nextCtx.BaseURL
+			finalURL := nextResponse.URL
+			s.prepareContentContext(nextCtx, book, chapter, nextResponse.Body, requestedURL, finalURL, nextChapterURL, bookVars, chapterVars)
+			fragment, _, extractErr := s.extractContent(nextResponse.Body, requestedURL, finalURL, nextCtx, chapter.URL)
+			if extractErr != nil {
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, finalURL, extractErr)
+			}
+			result.Pages = append(result.Pages, ContentPage{HTML: fragment, BaseURL: finalURL})
+			visited[canonicalPageURL(nextURL)] = true
+			visited[canonicalPageURL(requestedURL)] = true
+			visited[canonicalPageURL(finalURL)] = true
+			pagesFetched++
 		}
-		if pagesFetched >= maxContentPages {
-			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, currentURL,
-				fmt.Errorf("本章正文分页超过 %d 页上限，已停止以避免不完整正文", maxContentPages))
+	} else if len(firstNext) == 1 {
+		nextURL := firstNext[0]
+		for nextURL != "" {
+			if err := ctx.Err(); err != nil {
+				return Content{}, err
+			}
+			if pagesFetched >= maxContentPages {
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, currentURL,
+					fmt.Errorf("本章正文分页超过 %d 页上限，已停止以避免不完整正文", maxContentPages))
+			}
+			nextResponse, nextCtx, fetchErr := s.fetchPrepared(ctx, nextURL, nextURL, "", pagesFetched+1, prepare)
+			if fetchErr != nil {
+				return Content{}, wrapFetchError(StageContent, s.Source.BookSourceURL, nextURL, nextURL, fetchErr)
+			}
+			requestedURL := nextCtx.BaseURL
+			finalURL := nextResponse.URL
+			s.prepareContentContext(nextCtx, book, chapter, nextResponse.Body, requestedURL, finalURL, nextChapterURL, bookVars, chapterVars)
+			fragment, _, extractErr := s.extractContent(nextResponse.Body, requestedURL, finalURL, nextCtx, chapter.URL)
+			if extractErr != nil {
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, finalURL, extractErr)
+			}
+			result.Pages = append(result.Pages, ContentPage{HTML: fragment, BaseURL: finalURL})
+			visited[canonicalPageURL(nextURL)] = true
+			visited[canonicalPageURL(requestedURL)] = true
+			visited[canonicalPageURL(finalURL)] = true
+			currentBody = nextResponse.Body
+			currentCtx = nextCtx
+			currentURL = finalURL
+			currentRequestedURL = requestedURL
+			result.URL = finalURL
+			pagesFetched++
+
+			nextList, nextErr := resolveNextURLs(currentBody, currentCtx, currentRequestedURL, currentURL)
+			if nextErr != nil {
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, currentURL, fmt.Errorf("下一页正文规则: %w", nextErr))
+			}
+			if len(nextList) == 0 {
+				nextURL = ""
+			} else {
+				nextURL = nextList[0]
+			}
 		}
-		nextResponse, nextCtx, fetchErr := s.fetch(ctx, nextURL, currentURL, "", pagesFetched+1)
-		if fetchErr != nil {
-			return Content{}, wrapFetchError(StageContent, s.Source.BookSourceURL, nextURL, nextURL, fetchErr)
-		}
-		prepareContentContext(nextCtx, book, chapter, nextResponse.Body)
-		fragment, _, extractErr := s.extractContent(nextResponse.Body, nextResponse.URL, nextCtx, chapter.URL)
-		if extractErr != nil {
-			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, nextResponse.URL, extractErr)
-		}
-		result.Pages = append(result.Pages, ContentPage{HTML: fragment, BaseURL: nextResponse.URL})
-		visited[canonicalPageURL(nextURL)] = true
-		visited[canonicalPageURL(nextResponse.URL)] = true
-		currentBody = nextResponse.Body
-		currentCtx = nextCtx
-		currentURL = nextResponse.URL
-		result.URL = nextResponse.URL
-		pagesFetched++
 	}
 
 	if strings.TrimSpace(contentRule.SubContent) != "" {
 		subContent, subErr := s.Rules.String(contentRule.SubContent, firstBody, firstPageCtx)
-		if subErr != nil {
-			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstPageURL, fmt.Errorf("副内容规则: %w", subErr))
-		}
-		if strings.TrimSpace(subContent) != "" {
-			result.Pages = append(result.Pages, ContentPage{HTML: subContent, BaseURL: firstPageURL})
+		if subErr == nil && strings.TrimSpace(subContent) != "" {
+			raw := strings.TrimSpace(subContent)
+			baseURL := firstPageURL
+			if strings.HasPrefix(strings.ToLower(raw), "http") {
+				if resp, respCtx, fetchErr := s.fetchPrepared(ctx, raw, raw, "", 1, prepare); fetchErr == nil {
+					raw = resp.Body
+					baseURL = resp.URL
+					_ = respCtx
+				} else {
+					raw = ""
+				}
+			}
+			if raw != "" {
+				result.Pages = append(result.Pages, ContentPage{HTML: raw, BaseURL: baseURL})
+			}
 		}
 	}
 
 	if strings.TrimSpace(contentRule.ReplaceRegex) != "" {
-		for i := range result.Pages {
-			pageCtx := s.newRuleContext(ctx, result.Pages[i].BaseURL, "", 0)
-			pageCtx.Book = bookObjectMap(book)
-			pageCtx.Chapter = chapterObjectMap(chapter)
-			pageCtx.Src = result.Pages[i].HTML
-			replaced, replaceErr := s.Rules.String(contentRule.ReplaceRegex, result.Pages[i].HTML, pageCtx)
-			if replaceErr != nil {
-				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, result.Pages[i].BaseURL, fmt.Errorf("正文替换规则: %w", replaceErr))
-			}
-			result.Pages[i].HTML = replaced
+		joined := result.HTML()
+		lines := strings.Split(joined, "\n")
+		for i := range lines {
+			lines[i] = strings.TrimSpace(lines[i])
+		}
+		joined = strings.Join(lines, "\n")
+		replaceCtx := *firstPageCtx
+		replaceCtx.Src = firstBody
+		replaced, replaceErr := s.Rules.String(contentRule.ReplaceRegex, joined, &replaceCtx)
+		if replaceErr != nil {
+			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstFinalURL, fmt.Errorf("正文替换规则: %w", replaceErr))
+		}
+		if strings.TrimSpace(replaced) == "" {
+			// Legado replaces the whole content string; preserve an empty result
+			// so the normal empty-content validation below reports it.
+			result.Pages = []ContentPage{{HTML: replaced, BaseURL: firstFinalURL}}
+		} else {
+			result.Pages = []ContentPage{{HTML: replaced, BaseURL: firstFinalURL}}
 		}
 	}
+
+	chapter.Variable = encodeVars(chapterVars)
+	s.rememberBookVars(book, bookVars)
+	s.rememberChapterVars(book.BookURL, chapter.URL, chapter, chapterVars)
 
 	html := result.HTML()
 	if strings.TrimSpace(html) == "" ||
@@ -138,24 +253,35 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 	return result, nil
 }
 
-func prepareContentContext(rc *rule.Context, book Book, chapter Chapter, body string) {
-	rc.Book = bookObjectMap(book)
-	rc.Chapter = chapterObjectMap(chapter)
+func (s *Session) prepareContentContext(rc *rule.Context, book Book, chapter Chapter, body, baseURL, redirectURL, nextChapterURL string, bookVars, chapterVars map[string]string) {
+	rc.Book = s.bookObjectMap(book, bookVars)
+	rc.Chapter = s.chapterObjectMap(book, chapter, chapterVars)
 	rc.Src = body
+	rc.BaseURL = baseURL
+	rc.Redirect = redirectURL
+	rc.NextChapterURL = nextChapterURL
+	rc.FromBookInfo = false
+	if rc.Vars == nil {
+		rc.Vars = &rule.Vars{}
+	}
+	rc.Vars.Book = bookVars
+	rc.Vars.Chapter = chapterVars
 }
 
-func (s *Session) extractContent(body, pageURL string, rc *rule.Context, chapterURL string) (string, string, error) {
+func (s *Session) extractContent(body, baseURL, redirectURL string, rc *rule.Context, chapterURL string) (string, string, error) {
 	contentRule := s.Source.RuleContent
 	evalCtx := *rc
+	evalCtx.BaseURL = baseURL
+	evalCtx.Redirect = redirectURL
 	evalCtx.Src = body
-	evalCtx.BaseURL = pageURL
-	evalCtx.Redirect = pageURL
-	fragment, err := s.Rules.String(contentRule.Content, body, &evalCtx)
+	contentCtx := evalCtx
+	contentCtx.NoUnescape = true
+	fragment, err := s.Rules.String(contentRule.Content, body, &contentCtx)
 	if err != nil {
 		return "", "", fmt.Errorf("正文规则: %w", err)
 	}
 	if strings.TrimSpace(fragment) == "" {
-		return "", "", fmt.Errorf("正文规则未取到内容: %s", pageURL)
+		return "", "", fmt.Errorf("正文规则未取到内容: %s", redirectURL)
 	}
 	titleOverride := ""
 	if strings.TrimSpace(contentRule.Title) != "" {

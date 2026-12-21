@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
+
+const ruleRegexTimeout = 2 * time.Second
 
 const (
 	StageSearch  = "搜索"
@@ -26,6 +29,7 @@ type Book struct {
 	WordCount   string `json:"wordCount,omitempty"`
 	SourceURL   string `json:"sourceUrl"`
 	SourceName  string `json:"sourceName"`
+	Variable    string `json:"variable,omitempty"`
 }
 
 type Chapter struct {
@@ -34,6 +38,7 @@ type Chapter struct {
 	URL      string `json:"url"`
 	IsVolume bool   `json:"isVolume,omitempty"`
 	IsVIP    bool   `json:"isVip,omitempty"`
+	Variable string `json:"variable,omitempty"`
 }
 
 type ContentPage struct {

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS source_state (
 	enabled INTEGER,
 	cookies TEXT NOT NULL DEFAULT '[]',
 	variable TEXT NOT NULL DEFAULT '',
+	source_kv TEXT NOT NULL DEFAULT '{}',
 	updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -84,6 +85,10 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("初始化数据表失败: %w", err)
 	}
 	if err := ensureColumn(db, "tasks", "export_options_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "source_state", "source_kv", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -148,4 +153,5 @@ type SourceState struct {
 	Enabled   *bool
 	Cookies   []netx.CookieRecord
 	Variable  string
+	SourceKV  map[string]string
 }

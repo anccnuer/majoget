@@ -19,7 +19,7 @@ type Capability struct {
 	Reasons []string
 }
 
-var legacyWebViewPattern = regexp.MustCompile(`(?i)webview["']?[[:space:]]*:[[:space:]]*(true|["'])`)
+var legacyWebViewPattern = regexp.MustCompile(`(?i)(webview["']?[[:space:]]*:[[:space:]]*(true|["']))|@webjs:|java\.webview|webviewgetsource`)
 
 // AnalyzeCapability identifies the features that are known to fall outside
 // the first-version compatibility contract. It is intentionally conservative:
@@ -96,6 +96,9 @@ func AnalyzeCapability(s *BookSource) Capability {
 			js = true
 		}
 	}
+	if s.RuleContent != nil && strings.TrimSpace(s.RuleContent.WebJS) != "" {
+		browser = true
+	}
 	if browser {
 		c.Level = SupportUnsupported
 		c.Reasons = append(c.Reasons, "规则要求 webView，需要真实浏览器环境")
@@ -106,9 +109,13 @@ func AnalyzeCapability(s *BookSource) Capability {
 		}
 		c.Reasons = append(c.Reasons, "包含脚本规则，仅支持常用 JS 子集")
 	}
-	if strings.TrimSpace(s.LoginURL) != "" || strings.TrimSpace(s.LoginUI) != "" {
+	if strings.TrimSpace(s.LoginCheckJS) != "" {
 		c.Level = SupportUnsupported
-		c.Reasons = append(c.Reasons, "书源需要登录（Cookie），当前不支持")
+		c.Reasons = append(c.Reasons, "书源明确要求登录校验（Cookie），当前不支持")
+	} else if strings.TrimSpace(s.LoginURL) != "" || strings.TrimSpace(s.LoginUI) != "" {
+		// A login entry is optional for many sources; only report it as a soft
+		// note and still attempt anonymous search/download.
+		c.Reasons = append(c.Reasons, "书源提供登录入口，将以未登录状态尝试")
 	}
 	if len(c.Reasons) == 0 {
 		c.Reasons = []string{"未发现已知的不支持标记"}

@@ -44,7 +44,11 @@ func ParseDocument(data []byte) ([]ParsedSource, []Issue) {
 			})
 			continue
 		}
-		rawCopy := append(json.RawMessage(nil), bytes.TrimSpace(item)...)
+		rawItem := bytes.TrimSpace(item)
+		if !json.Valid(rawItem) {
+			rawItem = sanitizeJSON(rawItem)
+		}
+		rawCopy := append(json.RawMessage(nil), rawItem...)
 		parsed = append(parsed, ParsedSource{Source: src, Raw: rawCopy, Index: index, Fingerprint: fingerprint})
 	}
 	return parsed, issues

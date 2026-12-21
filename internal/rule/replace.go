@@ -25,7 +25,22 @@ func applyPostRule(result any, pattern, replacement string, firstOnly bool) (any
 
 	replaceString := func(value string) (string, error) {
 		if firstOnly {
-			return re.Replace(value, replacement, 0, 1)
+			// Legado's ### semantics: locate the first match, keep only that
+			// matched substring, and apply replaceFirst inside it. If there is
+			// no match the result is empty.
+			match, findErr := re.FindStringMatch(value)
+			if findErr != nil {
+				return "", findErr
+			}
+			if match == nil {
+				return "", nil
+			}
+			matched := match.String()
+			replaced, replaceErr := re.Replace(matched, replacement, 0, 1)
+			if replaceErr != nil {
+				return "", replaceErr
+			}
+			return replaced, nil
 		}
 		return re.Replace(value, replacement, 0, -1)
 	}
@@ -35,6 +50,16 @@ func applyPostRule(result any, pattern, replacement string, firstOnly bool) (any
 		return nil, nil
 	case string:
 		return replaceString(v)
+	case captureGroups:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			replaced, err := replaceString(item)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, replaced)
+		}
+		return out, nil
 	case []string:
 		out := make([]string, 0, len(v))
 		for _, item := range v {

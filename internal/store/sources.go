@@ -107,12 +107,30 @@ func (s *Store) SaveVariable(sourceURL, variable string) error {
 	return nil
 }
 
+func (s *Store) SaveSourceKV(sourceURL string, values map[string]string) error {
+	if values == nil {
+		values = map[string]string{}
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO source_state(source_url, enabled, cookies, variable, source_kv, updated_at) VALUES(?, NULL, '[]', '', ?, ?)
+		ON CONFLICT(source_url) DO UPDATE SET source_kv=excluded.source_kv, updated_at=excluded.updated_at`,
+		sourceURL, string(encoded), unixMilli(time.Now()))
+	if err != nil {
+		return fmt.Errorf("保存书源键值变量失败: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) GetSourceState(sourceURL string) (SourceState, error) {
-	state := SourceState{SourceURL: sourceURL, Cookies: []netx.CookieRecord{}}
+	state := SourceState{SourceURL: sourceURL, Cookies: []netx.CookieRecord{}, SourceKV: map[string]string{}}
 	var enabled sql.NullBool
-	var cookiesJSON, variable string
-	err := s.db.QueryRow(`SELECT enabled, cookies, variable FROM source_state WHERE source_url = ?`, sourceURL).
-		Scan(&enabled, &cookiesJSON, &variable)
+	var cookiesJSON, variable, sourceKV string
+	err := s.db.QueryRow(`SELECT enabled, cookies, variable, source_kv FROM source_state WHERE source_url = ?`, sourceURL).
+		Scan(&enabled, &cookiesJSON, &variable, &sourceKV)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, nil
 	}
@@ -127,11 +145,17 @@ func (s *Store) GetSourceState(sourceURL string) (SourceState, error) {
 	if cookiesJSON != "" {
 		_ = json.Unmarshal([]byte(cookiesJSON), &state.Cookies)
 	}
+	if sourceKV != "" {
+		_ = json.Unmarshal([]byte(sourceKV), &state.SourceKV)
+	}
+	if state.SourceKV == nil {
+		state.SourceKV = map[string]string{}
+	}
 	return state, nil
 }
 
 func (s *Store) ListSourceStates() (map[string]SourceState, error) {
-	rows, err := s.db.Query(`SELECT source_url, enabled, cookies, variable FROM source_state`)
+	rows, err := s.db.Query(`SELECT source_url, enabled, cookies, variable, source_kv FROM source_state`)
 	if err != nil {
 		return nil, err
 	}
@@ -140,8 +164,8 @@ func (s *Store) ListSourceStates() (map[string]SourceState, error) {
 	for rows.Next() {
 		var state SourceState
 		var enabled sql.NullBool
-		var cookiesJSON string
-		if err := rows.Scan(&state.SourceURL, &enabled, &cookiesJSON, &state.Variable); err != nil {
+		var cookiesJSON, sourceKV string
+		if err := rows.Scan(&state.SourceURL, &enabled, &cookiesJSON, &state.Variable, &sourceKV); err != nil {
 			return nil, err
 		}
 		if enabled.Valid {
@@ -151,6 +175,10 @@ func (s *Store) ListSourceStates() (map[string]SourceState, error) {
 		state.Cookies = []netx.CookieRecord{}
 		if cookiesJSON != "" {
 			_ = json.Unmarshal([]byte(cookiesJSON), &state.Cookies)
+		}
+		state.SourceKV = map[string]string{}
+		if sourceKV != "" {
+			_ = json.Unmarshal([]byte(sourceKV), &state.SourceKV)
 		}
 		out[state.SourceURL] = state
 	}

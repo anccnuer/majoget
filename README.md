@@ -233,9 +233,10 @@ Get-Content .\hff.json -Raw | .\legado-cli.exe import -
 先说好消息，这些已经能用：
 
 - 搜索、详情、目录、正文，目录和正文都能翻页。
-- 常规的 HTML 规则、JSONPath、XPath、`||` 和 `&&` 组合、`##正则##替换` 后处理。
-- 书源里带 JavaScript 的也能跑，脚本在一个沙箱里执行，没有文件和系统权限。
-- GBK、Big5 这类非 UTF-8 站点会自动认编码。
+- 常规的 HTML 规则（含 `tag.div.-1`、`!0`、`[0,2]`、`[-1:0]` 索引）、JSONPath（含正则过滤、`length()`）、XPath（含 XML/表格片段）、`||`/`&&`/`%%` 组合、`##正则##替换`/`###` 后处理、`@put`/`@get`、`{{内嵌规则}}`、`$N` 捕获组。
+- 书源里带 JavaScript 的也能跑，脚本在沙箱里执行，没有文件和系统权限；常用 `java.*`（HTTP、`getElements`/`getString`、编码/摘要/AES、时间、URL）、`org.jsoup.Jsoup.parse` 和 `jsLib` 都可用。
+- URL 规则支持 `<js>`/`@js:`、分页占位符、`{{}}`、POST/JSON、GBK/Big5 编码、`header` 脚本、`bodyJs`、超时/重定向选项和书源级 `concurrentRate` 限速。
+- GBK、Big5 这类非 UTF-8 站点会自动认编码；导入支持注释/尾逗号、`bookSourceType` 字符串等宽松 JSON。
 - 请求跟着 `Retry-After` 重试 429 / 5xx，不会把服务器的一个「稍等」当成失败直接放弃。
 
 然后是坏消息，这些它干不了（不是懒，是真做不到）：
@@ -243,7 +244,7 @@ Get-Content .\hff.json -Raw | .\legado-cli.exe import -
 - **整个书源就是一个 JS 文件**（`mainJs`）的，不跑，会直接标成「不支持」。
 - 需要**真浏览器**的：webView、验证码、需要点按钮登录、Cloudflare 那种「你是人类吗」。碰到就报不支持，不会把拦截页面当正文存下来骗你。
 - 交互式登录界面、发现页、评论、RSS、音频/视频/图片书源、书源编辑器。
-- Legado JS API 的一小部分（`cache.*`、`java.ajaxAll` 之类）没实现。碰到会明确报错并保留原因，**不会静默返回空结果冒充成功**——这条我比较在意，假成功比真失败更气人。
+- 冷门扩展：`cache.*`、本地文件/压缩包/字体、图片解码（`imageDecode`/`CoverDecodeJS`）、`startBrowser`、`openVideoPlayer`、`contentBatch` 批量正文，以及 Cookie/登录校验（`cookie.*`、`loginCheckJs`）。碰到会明确报 `UnsupportedError` 并保留原因，**不会静默返回空结果冒充成功**——这条我比较在意，假成功比真失败更气人。
 - 没有后台常驻进程，关掉程序任务就停（状态会存成暂停）。
 
 书源规则本来就没有统一标准，写得再兼容也总有意外。建议先用 `legado-cli.exe sources` 和 `search` 单测一个书源，能过了再往 TUI 里扔。
