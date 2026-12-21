@@ -28,6 +28,12 @@ type notice struct {
 	text string
 }
 
+type noticeEntry struct {
+	at   time.Time
+	kind string
+	text string
+}
+
 // noticeTTL keeps transient feedback from piling up: a stale "saved" or error
 // line is worse than no line at all. Errors stay longer because they may need
 // to be read carefully.
@@ -51,7 +57,9 @@ type App struct {
 	paths         config.Paths
 	sourceDir     string
 	openPath      func(string) error
+	copyText      func(string) error
 	savedSettings config.Settings
+	checkSource   sourceCheckFunc
 
 	width  int
 	height int
@@ -64,7 +72,8 @@ type App struct {
 	overlay *overlay
 	notice  notice
 	// noticeAt timestamps the notice so the tick can expire it.
-	noticeAt time.Time
+	noticeAt  time.Time
+	noticeLog []noticeEntry
 
 	// hits is the clickable map produced by the last View(); views record
 	// rectangles into pendingHits, which View translates into screen space.
@@ -90,8 +99,13 @@ func New(st *store.Store, manager *jobs.Manager, paths config.Paths, settings co
 	a.downloads.init()
 	a.sources.init()
 	a.settings.init(settings)
+	a.checkSource = defaultSourceCheck
+	a.copyText = copyToClipboard
 	if err := a.reloadCatalog(); err != nil {
 		return nil, err
+	}
+	if history, err := st.SearchHistory(50); err == nil {
+		a.find.history = history
 	}
 	a.syncFindFocus()
 	a.refreshTasks()
@@ -129,6 +143,12 @@ func (a *App) refreshTasks() {
 func (a *App) setNotice(kind, text string) {
 	a.notice = notice{kind: kind, text: text}
 	a.noticeAt = time.Now()
+	if text != "" {
+		a.noticeLog = append(a.noticeLog, noticeEntry{at: a.noticeAt, kind: kind, text: text})
+		if len(a.noticeLog) > 100 {
+			a.noticeLog = a.noticeLog[len(a.noticeLog)-100:]
+		}
+	}
 }
 
 func (a *App) expireNotice(now time.Time) {
@@ -186,7 +206,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.find.onResize(a.width)
 		return a, nil
 	case tickMsg:
-		a.refreshTasks()
+		// Only poll the database while something is actually queued or running;
+		// idle windows still tick for notice expiry but do not touch SQLite.
+		if a.activeTaskCount() > 0 {
+			a.refreshTasks()
+		}
 		a.expireNotice(time.Time(msg))
 		return a, tickCmd()
 	case tea.MouseMsg:
@@ -197,6 +221,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.onTOCLoaded(msg)
 	case importDoneMsg:
 		return a, a.onImportDone(msg)
+	case sourceTestMsg:
+		return a, a.onSourceTestMsg(msg)
+	case sourceTestFinishedMsg:
+		return a, a.onSourceTestFinished(msg)
 	case tea.KeyMsg:
 		return a.handleKey(msg)
 	}
@@ -228,6 +256,9 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		case "?":
 			a.openHelpOverlay()
+			return a, nil
+		case "!":
+			a.openNoticeLogOverlay()
 			return a, nil
 		case "q":
 			return a, a.requestQuit()
@@ -388,7 +419,35 @@ func (a *App) statusLine(width int) string {
 		style = styleErr
 		prefix = "✗ "
 	}
-	return style.Render(truncate(prefix+a.notice.text, width-1))
+	suffix := "  [! 记录]"
+	textWidth := width - 1 - displayWidth(suffix)
+	if textWidth < 8 {
+		return style.Render(truncate(prefix+a.notice.text, width-1))
+	}
+	return style.Render(truncate(prefix+a.notice.text, textWidth)) + styleDim.Render(suffix)
+}
+
+func (a *App) openNoticeLogOverlay() {
+	if len(a.noticeLog) == 0 {
+		a.openDetailOverlay("noticeLog", "消息记录", []string{"还没有消息记录。"})
+		return
+	}
+	lines := make([]string, 0, len(a.noticeLog)+1)
+	lines = append(lines, "最近的提示、警告和错误（新消息在前）。按 y 复制全部内容。", "")
+	for i := len(a.noticeLog) - 1; i >= 0; i-- {
+		entry := a.noticeLog[i]
+		prefix := "·"
+		switch entry.kind {
+		case "ok":
+			prefix = "✓"
+		case "warn":
+			prefix = "!"
+		case "err":
+			prefix = "✗"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s %s", entry.at.Format("15:04:05"), prefix, entry.text))
+	}
+	a.openDetailOverlay("noticeLog", "消息记录", lines)
 }
 
 func (a *App) footerLine(width int) string {
@@ -437,6 +496,9 @@ func (a *App) View() string {
 		}
 	}
 	a.finishHits(baseX, baseY)
+	if a.overlay == nil && a.notice.text != "" {
+		a.markHitAbs(0, 1+bodyHeight, width-1, hitTarget{kind: hitButton, key: "!"})
+	}
 	lines := make([]string, 0, bodyHeight+3)
 	lines = append(lines, header)
 	lines = append(lines, clipLines(body, width-1, bodyHeight)...)

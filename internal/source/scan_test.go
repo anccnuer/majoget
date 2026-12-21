@@ -170,4 +170,8 @@ func TestDirResolutionAndCapability(t *testing.T) {
 	if c.Level != SupportUnsupported {
 		t.Fatalf("webView capability = %+v", c)
 	}
+	c = AnalyzeCapability(&BookSource{LoginURL: "https://x.test/login"})
+	if c.Level != SupportUnsupported || !strings.Contains(strings.Join(c.Reasons, "；"), "登录") {
+		t.Fatalf("login capability = %+v", c)
+	}
 }

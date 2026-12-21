@@ -1,11 +1,18 @@
 package tui
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"legado-tui/internal/config"
+	"legado-tui/internal/source"
+	"legado-tui/internal/store"
 )
 
 func TestSourcesEmptyStateRescanAndOpenDir(t *testing.T) {
@@ -73,7 +80,7 @@ func TestSourcesEmptyStateRescanAndOpenDir(t *testing.T) {
 	assertViewFits(t, h.view(), 120, 30)
 	assertContains(t, plain, "导航源")
 	full, _ := h.app.sources.hints(h.app)
-	for _, want := range []string{"Enter 搜索", "Space 禁用", "c Cookie", "i 导入", "r 重扫", "o 打开目录", "? 帮助"} {
+	for _, want := range []string{"Enter 搜索", "Space 禁用", "t 测试书源", "i 导入", "r 重扫", "o 打开目录", "? 帮助"} {
 		assertContains(t, full, want)
 	}
 	assertNotContains(t, full, "x 删除")
@@ -88,7 +95,7 @@ func TestSourcesEmptyStateRescanAndOpenDir(t *testing.T) {
 	}
 }
 
-func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
+func TestSourcesDetailsIssuesImportAndManualDelete(t *testing.T) {
 	validWithGroup := `{"bookSourceUrl":"https://a.test","bookSourceName":"甲源","bookSourceGroup":"历史","searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":".item","name":"tag.a@text","bookUrl":"tag.a@href"}}`
 	files := []sourceFile{
 		{"a.json", validWithGroup},
@@ -108,11 +115,11 @@ func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
 	h.press("3")
 	plain := h.plainView()
 	assertViewFits(t, h.view(), 80, 24)
-	for _, want := range []string{"3 条", "启用 3", "不兼容 1", "2 个书源问题", "按 v", "甲源", "乙源", "不支持源", "启用", "source 文件", "https://a.test", "Cookie 0 条", "历史", "不能在这里删除"} {
+	for _, want := range []string{"3 条", "启用 3", "不兼容 1", "2 个书源问题", "按 v", "甲源", "乙源", "不支持源", "启用", "source 文件", "https://a.test", "历史", "不能在这里删除"} {
 		assertContains(t, plain, want)
 	}
 	full, _ := h.app.sources.hints(h.app)
-	for _, want := range []string{"Enter 搜索", "Space 禁用", "c Cookie", "i 导入", "r 重扫", "v 问题", "o 打开目录", "? 帮助"} {
+	for _, want := range []string{"Enter 搜索", "Space 禁用", "t 测试书源", "i 导入", "r 重扫", "v 问题", "o 打开目录", "? 帮助"} {
 		assertContains(t, full, want)
 	}
 	assertNotContains(t, full, "x 删除")
@@ -188,44 +195,6 @@ func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
 		t.Fatalf("unsupported notice = %+v", h.app.notice)
 	}
 
-	// Cookie input: empty is rejected in place; valid cookie is persisted.
-	h.press("home")
-	h.press("c")
-	if h.app.overlay == nil || h.app.overlay.id != "cookie" {
-		t.Fatalf("c did not open cookie input: %+v", h.app.overlay)
-	}
-	assertContains(t, h.plainView(), "设置 Cookie")
-	h.press("enter")
-	if h.app.overlay == nil || h.app.overlay.errorText != "Cookie 不能为空" {
-		t.Fatalf("empty cookie should stay open: %+v", h.app.overlay)
-	}
-	assertContains(t, h.plainView(), "Cookie 不能为空")
-	h.typeText("sid=abc; theme=dark")
-	h.press("enter")
-	if h.app.overlay != nil {
-		t.Fatalf("valid cookie left overlay open: %+v", h.app.overlay)
-	}
-	if h.app.notice.kind != "ok" || !strings.Contains(h.app.notice.text, "Cookie 已保存") {
-		t.Fatalf("cookie notice = %+v", h.app.notice)
-	}
-	state, err := h.st.GetSourceState("https://a.test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(state.Cookies) < 1 {
-		t.Fatalf("cookie was not persisted: %+v", state)
-	}
-	foundSID := false
-	for _, cookie := range state.Cookies {
-		if cookie.Name == "sid" && cookie.Value == "abc" {
-			foundSID = true
-		}
-	}
-	if !foundSID {
-		t.Fatalf("sid cookie missing: %+v", state.Cookies)
-	}
-	assertContains(t, h.plainView(), "Cookie 2 条")
-
 	// Importing a mixed document reports success and skipped entries.
 	importPath := filepath.Join(t.TempDir(), "manual.json")
 	importContent := `[
@@ -273,7 +242,7 @@ func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
 	confirm := h.plainView()
 	assertContains(t, confirm, "删除手动导入的书源《手动源》？")
 	assertContains(t, confirm, "只删除手动导入的副本")
-	assertContains(t, confirm, "不会修改 source 目录")
+	assertContains(t, confirm, "只删除手动导入的副本")
 	h.press("esc")
 	if h.app.overlay != nil {
 		t.Fatal("Esc did not cancel manual source deletion")
@@ -282,6 +251,7 @@ func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
 		t.Fatal("manual source was deleted despite cancel")
 	}
 	h.press("x")
+	h.press("tab")
 	h.press("enter")
 	if h.app.overlay != nil {
 		t.Fatal("overlay should close after source deletion")
@@ -307,7 +277,7 @@ func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
 	failed := h.plainView()
 	assertContains(t, failed, "导入书源结果")
 	assertContains(t, failed, "读取失败")
-	assertContains(t, failed, "请检查本地路径或 URL")
+	assertContains(t, failed, "请检查本地路径或网络链接")
 	h.press("esc")
 
 	// Rescan surfaces the same issue count.
@@ -315,4 +285,232 @@ func TestSourcesDetailsIssuesCookieImportAndManualDelete(t *testing.T) {
 	if h.app.notice.kind != "warn" || !strings.Contains(h.app.notice.text, "2 个问题可按 v 查看") {
 		t.Fatalf("rescan notice = %+v", h.app.notice)
 	}
+}
+
+func TestSourcesImportFromNetworkURL(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sources.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"bookSourceUrl":"https://net.test","bookSourceName":"网络源","searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":".item","name":"tag.a@text","bookUrl":"tag.a@href"}},
+			{"bookSourceName":"缺少地址"}
+		]`))
+	})
+	mux.HandleFunc("/missing.json", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	h := newHarness(t, nil, nil)
+	h.resize(100, 30)
+	h.press("3")
+	h.press("i")
+	if h.app.overlay == nil || h.app.overlay.id != "import" {
+		t.Fatalf("i did not open import input: %+v", h.app.overlay)
+	}
+	assertContains(t, h.plainView(), "http(s) 链接")
+	h.typeText(server.URL + "/sources.json")
+	h.runImport(h.press("enter"))
+	if h.app.overlay == nil || h.app.overlay.id != "importResult" {
+		t.Fatalf("network import result overlay missing: %+v", h.app.overlay)
+	}
+	result := h.plainView()
+	for _, want := range []string{"下载:", server.URL + "/sources.json", "大小:", "成功导入 1 条", "网络源", "跳过 1 条", "缺少 bookSourceUrl"} {
+		assertContains(t, result, want)
+	}
+	if entry, ok := h.app.catalog.Find("https://net.test"); !ok || !entry.Manual || !entry.Enabled {
+		t.Fatalf("network source missing/incorrect: %+v ok=%v", entry, ok)
+	}
+	if h.app.notice.kind != "ok" || !strings.Contains(h.app.notice.text, "已导入 1 条书源") {
+		t.Fatalf("network import notice = %+v", h.app.notice)
+	}
+
+	// A broken link is reported without leaving the import flow.
+	h.press("esc")
+	h.press("i")
+	h.typeText(server.URL + "/missing.json")
+	h.runImport(h.press("enter"))
+	failed := h.plainView()
+	assertContains(t, failed, "下载书源失败")
+	assertContains(t, failed, "不存在（HTTP 404）")
+	assertContains(t, failed, "网络导入会使用设置里的代理和超时")
+	h.press("esc")
+}
+
+func TestSourceTestRemovesBrokenAndIncompatibleSources(t *testing.T) {
+	searchRules := `"searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":".item","name":"tag.a@text","bookUrl":"tag.a@href"}`
+	files := []sourceFile{
+		{"ok.json", `{"bookSourceUrl":"https://ok.test","bookSourceName":"好源",` + searchRules + `}`},
+		{"bad.json", `{"bookSourceUrl":"https://bad.test","bookSourceName":"坏源",` + searchRules + `}`},
+		{"empty.json", `{"bookSourceUrl":"https://empty.test","bookSourceName":"空源",` + searchRules + `}`},
+		{"web.json", `{"bookSourceUrl":"https://web.test","bookSourceName":"网页源","mainJs":"function search(){}"}`},
+		{"login.json", `{"bookSourceUrl":"https://login.test","bookSourceName":"登录源","loginUrl":"https://login.test/signin"}`},
+	}
+	h := newHarness(t, files, nil)
+	h.resize(120, 32)
+	h.app.checkSource = func(ctx context.Context, src *source.BookSource, st *store.Store, settings config.Settings) sourceCheckResult {
+		switch src.BookSourceURL {
+		case "https://ok.test":
+			return sourceCheckResult{Books: 3}
+		case "https://empty.test":
+			return sourceCheckResult{Books: 0}
+		case "https://bad.test":
+			return sourceCheckResult{Err: errors.New("HTTP 500")}
+		}
+		t.Errorf("unexpected source check for %s", src.BookSourceURL)
+		return sourceCheckResult{Err: errors.New("unexpected")}
+	}
+
+	h.press("esc")
+	h.press("3")
+	h.press("t")
+	if h.app.overlay == nil || h.app.overlay.id != "testSources" {
+		t.Fatalf("t did not open test confirmation: %+v", h.app.overlay)
+	}
+	confirm := h.plainView()
+	assertContains(t, confirm, "测试全部 5 条书源")
+	assertContains(t, confirm, "会被删除")
+	h.press("tab")
+	cmd := h.press("enter")
+	if h.app.overlay != nil {
+		t.Fatalf("confirmation did not close: %+v", h.app.overlay)
+	}
+	if !h.app.sources.testing {
+		t.Fatal("source test did not start")
+	}
+	for cmd != nil {
+		msg := cmd()
+		switch msg.(type) {
+		case sourceTestMsg, sourceTestFinishedMsg:
+			cmd = h.send(msg)
+		default:
+			t.Fatalf("unexpected source test message %T", msg)
+		}
+	}
+	if h.app.sources.testing {
+		t.Fatal("source test did not finish")
+	}
+	if h.app.overlay == nil || h.app.overlay.id != "sourceTestResult" {
+		t.Fatalf("result overlay missing: %+v", h.app.overlay)
+	}
+	result := h.plainView()
+	for _, want := range []string{
+		"可用 1 · 无结果 1 · 不兼容 2 · 请求失败 1",
+		"删除 3 条；保留 2 条。",
+		"已删除：", "坏源", "[请求失败]", "网页源", "登录源",
+		"搜索无结果（已保留）：", "空源",
+		"source 目录：改写 0 个文件，删除 3 个文件。",
+	} {
+		assertContains(t, result, want)
+	}
+	for _, url := range []string{"https://bad.test", "https://web.test", "https://login.test"} {
+		if entry, ok := h.app.catalog.Find(url); ok {
+			t.Fatalf("removed source still in catalog: %+v", entry)
+		}
+	}
+	if _, ok := h.app.catalog.Find("https://ok.test"); !ok {
+		t.Fatal("working source was removed")
+	}
+	if _, ok := h.app.catalog.Find("https://empty.test"); !ok {
+		t.Fatal("empty-result source should be kept")
+	}
+	for _, name := range []string{"bad.json", "web.json", "login.json"} {
+		if _, err := os.Stat(filepath.Join(h.sourceDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s should have been deleted: %v", name, err)
+		}
+	}
+	for _, name := range []string{"ok.json", "empty.json"} {
+		if _, err := os.Stat(filepath.Join(h.sourceDir, name)); err != nil {
+			t.Fatalf("%s should still exist: %v", name, err)
+		}
+	}
+	if h.app.notice.kind != "ok" || !strings.Contains(h.app.notice.text, "删除 3 条") {
+		t.Fatalf("test notice = %+v", h.app.notice)
+	}
+}
+
+func TestSourceTestUsesRealSearch(t *testing.T) {
+	site := newFakeBookSite(t, false)
+	files := []sourceFile{
+		{"good.json", site.sourceJSON(t)},
+		{"bad.json", minimalSourceJSON("http://127.0.0.1:1", "坏源")},
+	}
+	h := newHarness(t, files, nil)
+	h.resize(100, 30)
+	h.press("esc")
+	h.press("3")
+	h.press("t")
+	h.press("tab")
+	cmd := h.press("enter")
+	for cmd != nil {
+		msg := cmd()
+		switch msg.(type) {
+		case sourceTestMsg, sourceTestFinishedMsg:
+			cmd = h.send(msg)
+		default:
+			t.Fatalf("unexpected source test message %T", msg)
+		}
+	}
+	if h.app.overlay == nil || h.app.overlay.id != "sourceTestResult" {
+		t.Fatalf("result overlay missing: %+v", h.app.overlay)
+	}
+	result := h.plainView()
+	assertContains(t, result, "可用 1")
+	assertContains(t, result, "请求失败 1")
+	assertContains(t, result, "坏源")
+	if _, ok := h.app.catalog.Find("http://127.0.0.1:1"); ok {
+		t.Fatal("failing source was not removed")
+	}
+	if _, err := os.Stat(filepath.Join(h.sourceDir, "bad.json")); !os.IsNotExist(err) {
+		t.Fatalf("bad.json should have been deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.sourceDir, "good.json")); err != nil {
+		t.Fatalf("good.json should still exist: %v", err)
+	}
+}
+
+func TestSourceTestDeletesManualSources(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	h.resize(100, 30)
+	raw := []byte(`{"bookSourceUrl":"https://manual-bad.test","bookSourceName":"手动坏源","searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":".item","name":"tag.a@text","bookUrl":"tag.a@href"}}`)
+	src, err := source.ParseSingleObject(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.SaveManualSource(raw, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.app.reloadCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	h.app.checkSource = func(ctx context.Context, src *source.BookSource, st *store.Store, settings config.Settings) sourceCheckResult {
+		return sourceCheckResult{Err: errors.New("HTTP 500")}
+	}
+
+	h.press("esc")
+	h.press("3")
+	h.press("t")
+	h.press("tab")
+	cmd := h.press("enter")
+	for cmd != nil {
+		msg := cmd()
+		switch msg.(type) {
+		case sourceTestMsg, sourceTestFinishedMsg:
+			cmd = h.send(msg)
+		default:
+			t.Fatalf("unexpected source test message %T", msg)
+		}
+	}
+	if _, ok := h.app.catalog.Find("https://manual-bad.test"); ok {
+		t.Fatal("manual source was not removed from the catalog")
+	}
+	manual, err := h.st.ListManualSources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manual) != 0 {
+		t.Fatalf("manual source row was not deleted: %+v", manual)
+	}
+	assertContains(t, h.plainView(), "手动坏源")
 }

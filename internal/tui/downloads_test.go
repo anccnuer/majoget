@@ -250,6 +250,8 @@ func TestDownloadsGroupingSelectionActionsDetailAndDelete(t *testing.T) {
 		t.Fatalf("canceling confirmation still deleted task: %v", err)
 	}
 	h.press("d")
+	// Destructive dialogs start on Cancel; Tab moves to Confirm.
+	h.press("tab")
 	h.press("enter")
 	if h.app.overlay != nil {
 		t.Fatal("overlay should close after confirming deletion")

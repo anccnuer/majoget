@@ -6,8 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"legado-tui/internal/config"
 	"legado-tui/internal/jobs"
@@ -22,10 +25,16 @@ var version = "dev"
 func main() {
 	sourceOverride := flag.String("source-dir", "", "书源目录（默认是可执行文件旁的 source 目录）")
 	showVersion := flag.Bool("version", false, "显示版本")
+	themeMode := flag.String("theme", "auto", "配色主题：auto、dark 或 light")
+	noColor := flag.Bool("no-color", false, "禁用颜色输出（也支持 NO_COLOR 环境变量）")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("legado-tui", version)
 		return
+	}
+	tui.SetTheme(*themeMode)
+	if *noColor || strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
+		lipgloss.SetColorProfile(termenv.Ascii)
 	}
 	if err := run(*sourceOverride); err != nil {
 		fmt.Fprintln(os.Stderr, "启动失败:", err)

@@ -26,6 +26,7 @@ const (
 	hitDialogConfirm
 	hitDialogCancel
 	hitMoreRow
+	hitCopyPath
 )
 
 type hitTarget struct {
@@ -99,6 +100,7 @@ func (a *App) hitAt(x, y int) (hitTarget, bool) {
 func (a *App) renderBar(buttons []barButton, row, width int) string {
 	var out strings.Builder
 	x := 0
+	dropped := false
 	for _, button := range buttons {
 		if button.action == "" {
 			continue
@@ -114,7 +116,8 @@ func (a *App) renderBar(buttons []barButton, row, width int) string {
 			separator = " "
 		}
 		if x+displayWidth(separator)+w > width {
-			break
+			dropped = true
+			continue
 		}
 		if separator != "" {
 			out.WriteString(separator)
@@ -127,6 +130,12 @@ func (a *App) renderBar(buttons []barButton, row, width int) string {
 		out.WriteString(style.Render(cell))
 		a.markHit(x, row, w, hitTarget{kind: hitButton, key: button.action})
 		x += w
+	}
+	if dropped && x+1 <= width {
+		out.WriteString(" ")
+		x++
+		out.WriteString(styleDim.Render("…"))
+		a.markHit(x, row, 1, hitTarget{kind: hitButton, key: "?"})
 	}
 	return out.String()
 }
@@ -180,15 +189,11 @@ func (a *App) wheel(delta int) tea.Cmd {
 				o.scroll = 0
 			}
 		case overlayChoice:
-			o.cursor += delta
-			if o.cursor < 0 {
-				o.cursor = 0
-			}
-			if o.cursor > len(o.choices)-1 {
-				o.cursor = len(o.choices) - 1
-			}
-			if o.cursor < 0 {
-				o.cursor = 0
+			o.moveChoice(delta)
+		case overlayDownload:
+			if draft := a.currentDraft(); draft != nil && draft.Sheet != nil {
+				draft.Sheet.moveCursor(delta)
+				draft.Sheet.Err = ""
 			}
 		}
 		return nil
@@ -212,23 +217,31 @@ func (a *App) wheel(delta int) tea.Cmd {
 		}
 		f.moveSelection(f.resultRows(), step)
 	case secDownloads:
-		a.downloads.selectedID = moveTaskSelection(a.tasks, a.downloads.selectedID, step)
+		visible := a.downloads.visibleTasks(a.tasks)
+		a.downloads.selectedID = moveTaskSelection(visible, a.downloads.selectedID, step)
 	case secSources:
 		if a.catalog == nil || len(a.catalog.Entries) == 0 {
 			return nil
 		}
-		idx, ok := a.selectedSource()
-		if !ok {
+		visible := a.sources.filteredSourceIndices(a)
+		if len(visible) == 0 {
 			return nil
 		}
-		idx += step
-		if idx < 0 {
-			idx = 0
+		pos := 0
+		for i, entryIdx := range visible {
+			if a.catalog.Entries[entryIdx].Source.BookSourceURL == a.sources.selectedURL {
+				pos = i
+				break
+			}
 		}
-		if idx > len(a.catalog.Entries)-1 {
-			idx = len(a.catalog.Entries) - 1
+		pos += step
+		if pos < 0 {
+			pos = 0
 		}
-		a.sources.selectedURL = a.catalog.Entries[idx].Source.BookSourceURL
+		if pos > len(visible)-1 {
+			pos = len(visible) - 1
+		}
+		a.sources.selectedURL = a.catalog.Entries[visible[pos]].Source.BookSourceURL
 	case secSettings:
 		a.settings.cursor += delta
 		if a.settings.cursor < 0 {
@@ -245,7 +258,7 @@ func (a *App) wheel(delta int) tea.Cmd {
 // Buttons, options and tabs act immediately.
 func (a *App) applyHit(target hitTarget) tea.Cmd {
 	switch target.kind {
-	case hitNav, hitButton, hitChoice, hitSheetOption, hitChapterToggle, hitDialogConfirm, hitDialogCancel, hitMoreRow:
+	case hitNav, hitButton, hitChoice, hitSheetOption, hitChapterToggle, hitDialogConfirm, hitDialogCancel, hitMoreRow, hitCopyPath:
 		return a.runHit(target)
 	case hitFindBook, hitTask, hitSource, hitSetting:
 		if a.rowSelected(target) {
@@ -319,6 +332,9 @@ func (a *App) runHit(target hitTarget) tea.Cmd {
 		}
 		a.closeOverlay()
 		return nil
+	case hitCopyPath:
+		a.copyValue("路径", target.key)
+		return nil
 	case hitMoreRow:
 		if len(a.find.visibleEntries()) > bookPreviewLimit {
 			a.find.expanded = !a.find.expanded
@@ -372,6 +388,9 @@ func (a *App) pressSectionKey(key string) tea.Cmd {
 	case "?":
 		a.openHelpOverlay()
 		return nil
+	case "!":
+		a.openNoticeLogOverlay()
+		return nil
 	case "search":
 		if a.section == secFind {
 			return a.startSearch()
@@ -418,6 +437,8 @@ func syntheticKey(key string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyHome}
 	case "end":
 		return tea.KeyMsg{Type: tea.KeyEnd}
+	case "ctrle", "ctrl+e":
+		return tea.KeyMsg{Type: tea.KeyCtrlE}
 	case "ctrlf", "ctrl+f":
 		return tea.KeyMsg{Type: tea.KeyCtrlF}
 	case "ctrlr", "ctrl+r":

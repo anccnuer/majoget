@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"time"
 
 	"legado-tui/internal/catalog"
 	"legado-tui/internal/config"
@@ -16,6 +19,7 @@ import (
 	"legado-tui/internal/netx"
 	"legado-tui/internal/source"
 	"legado-tui/internal/sourceclient"
+	"legado-tui/internal/sourcefetch"
 	"legado-tui/internal/store"
 )
 
@@ -31,10 +35,14 @@ func usage() {
 
 用法:
   legado-cli sources  [--source-dir DIR]
+  legado-cli import   本地文件|http(s)链接|-  [更多...] [--source-dir DIR] [--dry-run]
   legado-cli search   --key 关键词 [--source 名称或URL] [--source-dir DIR]
   legado-cli download --source 名称或URL --book 详情页URL [--out 目录] [--format txt,epub]
                       [--chapters all|1-5,8] [--bom] [--no-images] [--no-cover] [--source-dir DIR]
   legado-cli version
+
+import 可以从本地文件、http(s) 链接或标准输入（-）导入书源；网络导入会使用
+配置文件里的代理和超时设置。
 
 不传 --source-dir 时读取可执行文件旁的 source 目录（与 TUI 一致）。`)
 }
@@ -47,6 +55,8 @@ func run(args []string) int {
 	switch args[0] {
 	case "sources":
 		return runSources(args[1:])
+	case "import":
+		return runImport(args[1:])
 	case "search":
 		return runSearch(args[1:])
 	case "download":
@@ -160,6 +170,137 @@ func runSources(args []string) int {
 		fmt.Fprintf(os.Stderr, "问题: %s\n", issue.Message)
 	}
 	return 0
+}
+
+func runImport(args []string) int {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	sourceDir := fs.String("source-dir", "", "书源目录")
+	dryRun := fs.Bool("dry-run", false, "只解析并显示结果，不写入数据库")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	targets := fs.Args()
+	if len(targets) == 0 {
+		fmt.Fprintln(os.Stderr, "错误: 必须提供本地路径、http(s) 链接，或用 - 从标准输入读取")
+		return 2
+	}
+	e, err := openEnv(*sourceDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		return 1
+	}
+	defer e.close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	savedURLs := make([]string, 0)
+	totalSaved, totalSkipped, failures := 0, 0, 0
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr, "已中断")
+			return 1
+		}
+		label := target
+		if strings.TrimSpace(target) == "-" {
+			label = "标准输入"
+		}
+		fmt.Printf("导入: %s\n", label)
+		result, err := readImportTarget(ctx, target, e.settings)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "  失败:", err)
+			failures++
+			continue
+		}
+		if result.FromNetwork {
+			fmt.Printf("  下载: %s (%s)\n", result.Origin, sourcefetch.SizeText(result.Bytes))
+		}
+		parsed, issues := source.ParseDocument(result.Data)
+		saved := 0
+		for _, item := range parsed {
+			if !*dryRun {
+				if err := e.store.SaveManualSource(item.Raw, item.Source); err != nil {
+					fmt.Fprintln(os.Stderr, "  保存失败:", err)
+					failures++
+					break
+				}
+				savedURLs = append(savedURLs, item.Source.BookSourceURL)
+			}
+			saved++
+			fmt.Printf("  + %s  (%s)\n", item.Source.BookSourceName, item.Source.BookSourceURL)
+		}
+		if len(issues) > 0 {
+			fmt.Fprintf(os.Stderr, "  跳过 %d 条:\n", len(issues))
+			for _, issue := range issues {
+				fmt.Fprintln(os.Stderr, "    -", importIssueText(issue))
+			}
+		}
+		totalSaved += saved
+		totalSkipped += len(issues)
+		if saved == 0 {
+			failures++
+			fmt.Fprintln(os.Stderr, "  没有可导入的文本书源")
+		} else if *dryRun {
+			fmt.Printf("  可导入 %d 条（--dry-run，未保存）\n", saved)
+		} else {
+			fmt.Printf("  成功导入 %d 条\n", saved)
+		}
+	}
+
+	if !*dryRun && len(savedURLs) > 0 {
+		cat, err := catalog.Load(e.store, e.catalog.SourceDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "提示: 刷新书源列表失败:", err)
+		} else {
+			for _, url := range savedURLs {
+				entry, ok := cat.Find(url)
+				if ok && !entry.Manual {
+					fmt.Printf("注意: %s 已被 source 目录里的定义覆盖，目录版本优先\n", url)
+				} else if !ok {
+					fmt.Printf("注意: %s 没有出现在书源列表中（可能与其他书源冲突）\n", url)
+				}
+			}
+		}
+	}
+	fmt.Printf("合计: 导入 %d 条，跳过 %d 条，失败 %d 项\n", totalSaved, totalSkipped, failures)
+	if failures > 0 || totalSaved == 0 {
+		return 1
+	}
+	return 0
+}
+
+func readImportTarget(ctx context.Context, target string, settings config.Settings) (*sourcefetch.Result, error) {
+	if strings.TrimSpace(target) == "-" {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, sourcefetch.DefaultMaxBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("读取标准输入失败: %w", err)
+		}
+		if int64(len(data)) > sourcefetch.DefaultMaxBytes {
+			return nil, fmt.Errorf("标准输入超过 %d MiB 限制", sourcefetch.DefaultMaxBytes>>20)
+		}
+		if len(data) == 0 {
+			return nil, errors.New("标准输入为空")
+		}
+		return &sourcefetch.Result{Data: data, Requested: "-", Origin: "标准输入", Bytes: len(data)}, nil
+	}
+	return sourcefetch.Load(ctx, target, sourcefetch.Options{
+		Timeout: time.Duration(settings.HTTPTimeoutSec) * time.Second,
+		Proxy:   settings.Proxy,
+	})
+}
+
+func importIssueText(issue source.Issue) string {
+	prefix := ""
+	if issue.Index >= 0 {
+		prefix = fmt.Sprintf("[%d] ", issue.Index)
+	}
+	if issue.URL != "" {
+		prefix += issue.URL + " "
+	}
+	if issue.Kind != "" {
+		prefix += "[" + issue.Kind + "] "
+	}
+	return prefix + issue.Message
 }
 
 func runSearch(args []string) int {

@@ -51,8 +51,8 @@ func TestLayoutOnboardingFindResultsAndBook(t *testing.T) {
 		h.resize(120, 36)
 		h.typeText("书")
 		h.drainSearch(h.press("enter"))
-		if h.app.find.focus != findFocusList {
-			t.Fatalf("focus = %v, want list", h.app.find.focus)
+		if h.app.find.focus != findFocusInput {
+			t.Fatalf("focus = %v, want input", h.app.find.focus)
 		}
 		checkLayoutSizes(t, h, "第二本书", "第三本书", "? 帮助")
 		// Wide layout shows list and preview side by side; narrower layouts move
@@ -190,6 +190,10 @@ func TestLayoutDownloadsSourcesSettingsAndOverlays(t *testing.T) {
 	checkLayoutSizes(t, h, "单图上限（MiB）", "? 帮助")
 	// Dirty settings title and reset confirmation still fit.
 	h.press("enter")
+	if h.app.overlay == nil || h.app.overlay.id != "setting:number:imageMaxMiB" {
+		t.Fatalf("number editor missing: %+v", h.app.overlay)
+	}
+	h.press("esc")
 	h.resize(120, 36)
 	h.press("R")
 	if h.app.overlay == nil || h.app.overlay.id != "resetSettings" {

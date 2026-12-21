@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -13,27 +15,111 @@ const (
 )
 
 var (
-	styleTitle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("24")).Padding(0, 1)
-	styleNav        = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Padding(0, 1)
-	styleNavActive  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("117")).Padding(0, 1)
-	styleFocusBar   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("24"))
-	styleFocusLabel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("117"))
-	styleSelected   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("25"))
-	styleDim        = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	styleOK         = lipgloss.NewStyle().Foreground(lipgloss.Color("78"))
-	styleWarn       = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	styleErr        = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	styleHead       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("117"))
-	styleFooter     = lipgloss.NewStyle().Foreground(lipgloss.Color("248"))
-	styleLabel      = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
-	styleBox        = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("244")).Padding(0, 1)
-	styleBadge      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	styleTitle      lipgloss.Style
+	styleNav        lipgloss.Style
+	styleNavActive  lipgloss.Style
+	styleFocusBar   lipgloss.Style
+	styleFocusLabel lipgloss.Style
+	styleSelected   lipgloss.Style
+	styleDim        lipgloss.Style
+	styleOK         lipgloss.Style
+	styleWarn       lipgloss.Style
+	styleErr        lipgloss.Style
+	styleHead       lipgloss.Style
+	styleFooter     lipgloss.Style
+	styleLabel      lipgloss.Style
+	styleBox        lipgloss.Style
+	styleBadge      lipgloss.Style
 	// Clickable shortcut buttons. They show the key that does the same thing,
 	// so the mouse doubles as a legend for the keyboard.
-	styleBtn        = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	styleBtnPrimary = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("117"))
-	styleHelp       = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	styleBtn        lipgloss.Style
+	styleBtnPrimary lipgloss.Style
+	styleHelp       lipgloss.Style
 )
+
+func init() {
+	applyTheme(false)
+}
+
+// SetTheme selects the palette. "light" uses darker foreground colors that
+// stay readable on white/light terminals; "dark" keeps the original palette;
+// "auto" inspects COLORFGBG and otherwise defaults to dark.
+func SetTheme(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "light":
+		applyTheme(true)
+	case "dark":
+		applyTheme(false)
+	case "", "auto":
+		applyTheme(detectLightBackground())
+	default:
+		applyTheme(false)
+	}
+}
+
+func detectLightBackground() bool {
+	// Many terminals export COLORFGBG as "fg;bg" (or "fg;bold;bg").
+	parts := strings.Split(os.Getenv("COLORFGBG"), ";")
+	if len(parts) < 2 {
+		return false
+	}
+	bg, err := strconv.Atoi(strings.TrimSpace(parts[len(parts)-1]))
+	if err != nil {
+		return false
+	}
+	return bg >= 7
+}
+
+func applyTheme(light bool) {
+	if light {
+		styleTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("24")).Padding(0, 1)
+		styleNav = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Padding(0, 1)
+		styleNavActive = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("25")).Padding(0, 1)
+		styleFocusBar = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("24"))
+		styleFocusLabel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("25"))
+		styleSelected = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("25"))
+		styleDim = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
+		styleOK = lipgloss.NewStyle().Foreground(lipgloss.Color("28"))
+		styleWarn = lipgloss.NewStyle().Foreground(lipgloss.Color("166"))
+		styleErr = lipgloss.NewStyle().Foreground(lipgloss.Color("160"))
+		styleHead = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("25"))
+		styleFooter = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+		styleLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+		styleBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("242")).Padding(0, 1)
+		styleBadge = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("166"))
+		styleBtn = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+		styleBtnPrimary = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("25"))
+		styleHelp = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
+		return
+	}
+	styleTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("24")).Padding(0, 1)
+	styleNav = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Padding(0, 1)
+	styleNavActive = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("117")).Padding(0, 1)
+	styleFocusBar = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("24"))
+	styleFocusLabel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("117"))
+	styleSelected = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("25"))
+	styleDim = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	styleOK = lipgloss.NewStyle().Foreground(lipgloss.Color("78"))
+	styleWarn = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	styleErr = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	styleHead = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("117"))
+	styleFooter = lipgloss.NewStyle().Foreground(lipgloss.Color("248"))
+	styleLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
+	styleBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("244")).Padding(0, 1)
+	styleBadge = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	styleBtn = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	styleBtnPrimary = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("117"))
+	styleHelp = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+}
+
+// rowPrefix marks the cursor independently of background color so selected
+// rows remain visible with NO_COLOR or monochrome terminals.
+func rowPrefix(selected bool) string {
+	if selected {
+		return "› "
+	}
+	return "  "
+}
 
 func truncate(s string, width int) string {
 	if width <= 0 {

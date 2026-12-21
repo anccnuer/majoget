@@ -11,7 +11,6 @@ type SupportLevel string
 const (
 	SupportDirect      SupportLevel = "可用"
 	SupportNeedsJS     SupportLevel = "需要脚本"
-	SupportNeedsCookie SupportLevel = "需要登录"
 	SupportUnsupported SupportLevel = "不支持"
 )
 
@@ -108,10 +107,8 @@ func AnalyzeCapability(s *BookSource) Capability {
 		c.Reasons = append(c.Reasons, "包含脚本规则，仅支持常用 JS 子集")
 	}
 	if strings.TrimSpace(s.LoginURL) != "" || strings.TrimSpace(s.LoginUI) != "" {
-		if c.Level == SupportDirect || c.Level == SupportNeedsJS {
-			c.Level = SupportNeedsCookie
-		}
-		c.Reasons = append(c.Reasons, "书源带登录流程，只能手动导入 Cookie")
+		c.Level = SupportUnsupported
+		c.Reasons = append(c.Reasons, "书源需要登录（Cookie），当前不支持")
 	}
 	if len(c.Reasons) == 0 {
 		c.Reasons = []string{"未发现已知的不支持标记"}

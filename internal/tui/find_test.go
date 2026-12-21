@@ -115,8 +115,8 @@ func searchAndOpenBook(t *testing.T, h *harness, keyword string) {
 	t.Helper()
 	h.typeText(keyword)
 	h.drainSearch(h.press("enter"))
-	if h.app.find.focus != findFocusList {
-		t.Fatalf("focus after search = %v, want result list", h.app.find.focus)
+	if h.app.find.focus != findFocusInput {
+		t.Fatalf("focus after search = %v, want input", h.app.find.focus)
 	}
 	h.runTOC(h.press("enter"))
 	if h.app.find.currentBookKey == "" {
@@ -191,16 +191,17 @@ func TestFindSearchGroupsAsyncAcrossPagesAndStableSelection(t *testing.T) {
 	if f.groups[2].State != groupFailed || !strings.Contains(f.groups[2].Err, "后端故障详情-丙源") {
 		t.Fatalf("丙源 failure = %+v", f.groups[2])
 	}
-	if f.focus != findFocusList || f.input.Focused() {
-		t.Fatalf("focus should auto-move to results: focus=%v focused=%v", f.focus, f.input.Focused())
+	if f.focus != findFocusInput || !f.input.Focused() {
+		t.Fatalf("focus must stay in the input after results arrive: focus=%v focused=%v", f.focus, f.input.Focused())
 	}
 	// Selection is tracked by the merged book identity (title + author).
 	if f.selectedKey != bookIdentity("甲书一", "作者甲") {
 		t.Fatalf("initial selected key = %q", f.selectedKey)
 	}
 
-	// Move to the second book of 甲源; later appends from other sources must not
-	// move the selection.
+	// First Down enters the result list, the second moves to the second book of
+	// 甲源; later appends from other sources must not move the selection.
+	h.press("down")
 	h.press("down")
 	selected := f.selectedKey
 	if selected != bookIdentity("甲书二", "作者甲") {
@@ -418,7 +419,7 @@ func TestFindScopeAppliesAndHandlesDisabledScope(t *testing.T) {
 	if len(f.groups) != 2 || aHits.Load() != 1 || bHits.Load() != 1 {
 		t.Fatalf("initial search groups=%+v aHits=%d bHits=%d", f.groups, aHits.Load(), bHits.Load())
 	}
-	if f.focus != findFocusList {
+	if f.focus != findFocusInput {
 		t.Fatalf("focus after search = %v", f.focus)
 	}
 
@@ -454,6 +455,7 @@ func TestFindScopeAppliesAndHandlesDisabledScope(t *testing.T) {
 
 	// Disabling the only in-scope source keeps the scope and warns instead of
 	// silently falling back to all sources.
+	h.press("esc") // leave the keyword box before using global page shortcuts
 	h.press("3")
 	if h.app.section != secSources {
 		t.Fatalf("section = %v", h.app.section)
@@ -504,6 +506,7 @@ func TestFindScopeAppliesAndHandlesDisabledScope(t *testing.T) {
 
 	// Enter on the disabled source asks to enable-and-search, then switches to
 	// find scoped to it with an empty focused input.
+	h.press("esc")
 	h.press("3")
 	h.press("enter")
 	o = h.app.overlay
@@ -734,16 +737,17 @@ func TestFindBookDraftRangeJumpRefreshSheetAndFrozenTask(t *testing.T) {
 		t.Fatalf("expected both formats off: %+v", draft.Sheet)
 	}
 	assertContains(t, h.plainView(), "（需 EPUB）")
-	h.press("tab") // skips disabled cover/image rows and lands on TXT
-	if draft.Sheet.Cursor != 0 {
-		t.Fatalf("cursor after tab = %d, want 0", draft.Sheet.Cursor)
+	h.press("tab") // skips disabled cover/image rows and lands on output directory
+	if draft.Sheet.Cursor != 4 {
+		t.Fatalf("cursor after tab = %d, want 4", draft.Sheet.Cursor)
 	}
 	h.press("enter")
 	if h.app.overlay == nil || !strings.Contains(draft.Sheet.Err, "至少选择一种导出格式") {
 		t.Fatalf("zero formats should stay open: overlay=%v sheet=%+v", h.app.overlay, draft.Sheet)
 	}
 	assertContains(t, h.plainView(), "至少选择一种导出格式")
-	h.press("tab")
+	h.press("tab") // output directory -> TXT
+	h.press("tab") // TXT -> EPUB
 	h.press("space")
 	if !draft.Sheet.EPUB || draft.Sheet.TXT {
 		t.Fatalf("expected EPUB only: %+v", draft.Sheet)

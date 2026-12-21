@@ -1,22 +1,31 @@
 package tui
 
 import (
+	"context"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"legado-tui/internal/catalog"
-	"legado-tui/internal/netx"
+	"legado-tui/internal/config"
 	"legado-tui/internal/source"
+	"legado-tui/internal/sourcefetch"
 )
 
 type sourcesModel struct {
 	selectedURL string
+	filter      string
+	filtering   bool
+
+	testing     bool
+	testGen     int
+	testCh      chan sourceTestMsg
+	testCancel  context.CancelFunc
+	testTotal   int
+	testDone    int
+	testResults []sourceTestResult
 }
 
 func (s *sourcesModel) init() {}
@@ -35,10 +44,13 @@ func (s *sourcesModel) sync(cat *catalog.Catalog) {
 }
 
 type importDoneMsg struct {
-	input  string
-	parsed []source.ParsedSource
-	issues []source.Issue
-	err    error
+	input       string
+	origin      string
+	fromNetwork bool
+	bytes       int
+	parsed      []source.ParsedSource
+	issues      []source.Issue
+	err         error
 }
 
 func sourceIssueText(issue source.Issue) string {
@@ -74,18 +86,56 @@ func (a *App) sourceIssueLines() []string {
 	return lines
 }
 
+func sourceMatchesFilter(entry catalog.Entry, filter string) bool {
+	needle := strings.ToLower(strings.TrimSpace(filter))
+	if needle == "" {
+		return true
+	}
+	state := "启用"
+	if !entry.Enabled {
+		state = "禁用"
+	}
+	origin := "目录 source 文件"
+	if entry.Manual {
+		origin = "手动 手动导入"
+	}
+	haystack := strings.Join([]string{
+		entry.Source.BookSourceName, entry.Source.BookSourceURL, entry.Source.BookSourceGroup,
+		string(entry.Capability.Level), strings.Join(entry.Capability.Reasons, " "), state, origin,
+	}, " ")
+	return strings.Contains(strings.ToLower(haystack), needle)
+}
+
+// filteredSourceIndices returns catalog indexes that match the current filter.
+func (s *sourcesModel) filteredSourceIndices(a *App) []int {
+	if a.catalog == nil {
+		return nil
+	}
+	out := make([]int, 0, len(a.catalog.Entries))
+	for i, entry := range a.catalog.Entries {
+		if sourceMatchesFilter(entry, s.filter) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 func (a *App) selectedSource() (int, bool) {
 	s := &a.sources
 	if a.catalog == nil || len(a.catalog.Entries) == 0 {
 		return -1, false
 	}
-	for i, entry := range a.catalog.Entries {
-		if entry.Source.BookSourceURL == s.selectedURL {
+	visible := s.filteredSourceIndices(a)
+	if len(visible) == 0 {
+		return -1, false
+	}
+	for _, i := range visible {
+		if a.catalog.Entries[i].Source.BookSourceURL == s.selectedURL {
 			return i, true
 		}
 	}
-	s.selectedURL = a.catalog.Entries[0].Source.BookSourceURL
-	return 0, true
+	s.selectedURL = a.catalog.Entries[visible[0]].Source.BookSourceURL
+	return visible[0], true
 }
 
 func (a *App) setSourceEnabled(url string, enabled bool) error {
@@ -94,22 +144,6 @@ func (a *App) setSourceEnabled(url string, enabled bool) error {
 		return err
 	}
 	return a.reloadCatalog()
-}
-
-func (a *App) saveSourceCookie(sourceURL, value string) error {
-	state, err := a.st.GetSourceState(sourceURL)
-	if err != nil {
-		return err
-	}
-	jar := netx.NewJar()
-	jar.Load(state.Cookies)
-	if err := jar.SetRaw(sourceURL, value); err != nil {
-		return err
-	}
-	if err := a.st.SaveCookies(sourceURL, jar.Records()); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (a *App) deleteManualSource(url string) error {
@@ -174,46 +208,106 @@ func (a *App) openSourceDir() {
 
 func (a *App) updateSources(msg tea.KeyMsg) tea.Cmd {
 	s := &a.sources
+	key := msg.String()
+	if key == "esc" && s.testing {
+		a.cancelSourceTest()
+		return nil
+	}
+	// Inline filter editing: / starts it, Enter keeps the filter, Esc clears it.
+	if s.filtering {
+		switch msg.Type {
+		case tea.KeyEsc:
+			s.filter = ""
+			s.filtering = false
+			return nil
+		case tea.KeyEnter:
+			s.filtering = false
+			return nil
+		case tea.KeyBackspace:
+			runes := []rune(s.filter)
+			if len(runes) > 0 {
+				runes = runes[:len(runes)-1]
+			}
+			s.filter = string(runes)
+			if s.filter == "" {
+				s.filtering = false
+			}
+			return nil
+		case tea.KeyRunes:
+			if !msg.Alt {
+				s.filter += string(msg.Runes)
+			}
+			return nil
+		case tea.KeySpace:
+			s.filter += " "
+			return nil
+		}
+		if key == "ctrl+u" {
+			s.filter = ""
+			s.filtering = false
+		}
+		return nil
+	}
+	if key == "/" {
+		s.filtering = true
+		return nil
+	}
 	idx, ok := a.selectedSource()
 	if !ok {
-		switch msg.String() {
+		switch key {
 		case "i":
-			a.openInputOverlay("import", "导入书源", "本地路径或 URL:", "", false)
+			a.openInputOverlay("import", "导入书源", "本地路径或 http(s) 链接:", "", false)
 		case "r":
 			a.rescanSources()
 		case "o":
 			a.openSourceDir()
 		case "v":
 			a.openDetailOverlay("sourceIssues", "书源问题", a.sourceIssueLines())
+		case "esc":
+			if s.filter != "" {
+				s.filter = ""
+				return nil
+			}
+			a.switchSection(secFind)
 		}
 		return nil
 	}
 	entry := a.catalog.Entries[idx]
-	switch msg.String() {
+	visible := s.filteredSourceIndices(a)
+	pos := 0
+	for i, entryIdx := range visible {
+		if entryIdx == idx {
+			pos = i
+			break
+		}
+	}
+	switch key {
 	case "up", "k":
-		if idx > 0 {
-			s.selectedURL = a.catalog.Entries[idx-1].Source.BookSourceURL
+		if pos > 0 {
+			s.selectedURL = a.catalog.Entries[visible[pos-1]].Source.BookSourceURL
 		}
 	case "down", "j":
-		if idx < len(a.catalog.Entries)-1 {
-			s.selectedURL = a.catalog.Entries[idx+1].Source.BookSourceURL
+		if pos < len(visible)-1 {
+			s.selectedURL = a.catalog.Entries[visible[pos+1]].Source.BookSourceURL
 		}
 	case "pgup":
-		idx -= 8
-		if idx < 0 {
-			idx = 0
+		pos -= 8
+		if pos < 0 {
+			pos = 0
 		}
-		s.selectedURL = a.catalog.Entries[idx].Source.BookSourceURL
+		s.selectedURL = a.catalog.Entries[visible[pos]].Source.BookSourceURL
 	case "pgdown":
-		idx += 8
-		if idx >= len(a.catalog.Entries) {
-			idx = len(a.catalog.Entries) - 1
+		pos += 8
+		if pos >= len(visible) {
+			pos = len(visible) - 1
 		}
-		s.selectedURL = a.catalog.Entries[idx].Source.BookSourceURL
+		s.selectedURL = a.catalog.Entries[visible[pos]].Source.BookSourceURL
 	case "home":
-		s.selectedURL = a.catalog.Entries[0].Source.BookSourceURL
+		s.selectedURL = a.catalog.Entries[visible[0]].Source.BookSourceURL
 	case "end":
-		s.selectedURL = a.catalog.Entries[len(a.catalog.Entries)-1].Source.BookSourceURL
+		s.selectedURL = a.catalog.Entries[visible[len(visible)-1]].Source.BookSourceURL
+	case "y":
+		a.copyValue("书源地址", entry.Source.BookSourceURL)
 	case "enter":
 		if entry.Capability.Level == source.SupportUnsupported {
 			a.setNotice("err", fmt.Sprintf("《%s》暂不支持: %s", entry.Source.BookSourceName, strings.Join(entry.Capability.Reasons, "；")))
@@ -239,12 +333,10 @@ func (a *App) updateSources(msg tea.KeyMsg) tea.Cmd {
 		} else {
 			a.setNotice("", "已禁用《"+entry.Source.BookSourceName+"》")
 		}
-	case "c":
-		a.openInputOverlay("cookie", "设置 Cookie · 《"+entry.Source.BookSourceName+"》",
-			"粘贴浏览器里的 Cookie 头（name=value; name2=value2）：", "", true)
-		a.overlay.payload = entry.Source.BookSourceURL
+	case "t":
+		a.confirmSourceTest()
 	case "i":
-		a.openInputOverlay("import", "导入书源", "本地路径或 URL:", "", false)
+		a.openInputOverlay("import", "导入书源", "本地路径或 http(s) 链接:", "", false)
 	case "r":
 		a.rescanSources()
 	case "v":
@@ -255,66 +347,53 @@ func (a *App) updateSources(msg tea.KeyMsg) tea.Cmd {
 		if !entry.Manual {
 			return nil
 		}
-		a.openConfirmOverlay("deleteSource", "删除手动书源", []string{
+		a.openDangerConfirmOverlay("deleteSource", "删除手动书源", []string{
 			fmt.Sprintf("删除手动导入的书源《%s》？", entry.Source.BookSourceName),
 			entry.Source.BookSourceURL,
 			"",
-			"只删除手动导入的副本；启用状态和 Cookie 记录会保留，重新导入同一书源时继续沿用。不会修改 source 目录里的 JSON 文件，也不会删除已经下载的书籍。",
+			"只删除手动导入的副本；启用状态会保留，重新导入同一书源时继续沿用。不会修改 source 目录里的 JSON 文件。",
 		}, entry.Source.BookSourceURL, 0, false)
 	case "esc":
-		return nil
+		if s.filter != "" {
+			s.filter = ""
+			return nil
+		}
+		a.switchSection(secFind)
 	}
 	return nil
 }
 
-func importCmd(input string) tea.Cmd {
+func importCmd(input string, settings config.Settings) tea.Cmd {
 	return func() tea.Msg {
-		data, err := readImportInput(input)
+		result, err := sourcefetch.Load(context.Background(), input, sourcefetch.Options{
+			Timeout: time.Duration(settings.HTTPTimeoutSec) * time.Second,
+			Proxy:   settings.Proxy,
+		})
 		if err != nil {
 			return importDoneMsg{input: input, err: err}
 		}
-		parsed, issues := source.ParseDocument(data)
-		return importDoneMsg{input: input, parsed: parsed, issues: issues}
+		parsed, issues := source.ParseDocument(result.Data)
+		return importDoneMsg{
+			input: input, origin: result.Origin, fromNetwork: result.FromNetwork,
+			bytes: result.Bytes, parsed: parsed, issues: issues,
+		}
 	}
-}
-
-func readImportInput(input string) ([]byte, error) {
-	trimmed := strings.Trim(strings.TrimSpace(input), `"'`)
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		client := &http.Client{Timeout: 20 * time.Second}
-		response, err := client.Get(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("下载书源失败: %w", err)
-		}
-		defer response.Body.Close()
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return nil, fmt.Errorf("下载书源返回 HTTP %d", response.StatusCode)
-		}
-		data, err := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
-		if err != nil {
-			return nil, fmt.Errorf("读取书源响应失败: %w", err)
-		}
-		if len(data) > 8<<20 {
-			return nil, fmt.Errorf("书源文件超过 8 MiB 限制")
-		}
-		return data, nil
-	}
-	data, err := os.ReadFile(trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("读取书源文件失败: %w", err)
-	}
-	return data, nil
 }
 
 func (a *App) onImportDone(msg importDoneMsg) tea.Cmd {
 	if msg.err != nil {
 		failed := wrapPrefixed("读取失败: ", msg.err.Error(), 84)
-		failed = append(failed, "", "输入: "+msg.input, "请检查本地路径或 URL 后重试。读取书源不会执行任何脚本。")
+		failed = append(failed, "", "输入: "+msg.input, "请检查本地路径或网络链接后重试；网络导入会使用设置里的代理和超时。读取书源不会执行任何脚本。")
 		a.openDetailOverlay("importResult", "导入书源结果", failed)
 		return nil
 	}
 	lines := []string{}
+	if msg.fromNetwork {
+		lines = append(lines, wrapPrefixed("下载: ", msg.origin, 84)...)
+		lines = append(lines, "大小: "+sourcefetch.SizeText(msg.bytes))
+	} else if msg.origin != "" {
+		lines = append(lines, wrapPrefixed("读取: ", msg.origin, 84)...)
+	}
 	savedURLs := make([]string, 0)
 	var saveErr error
 	for _, parsed := range msg.parsed {
@@ -349,7 +428,10 @@ func (a *App) onImportDone(msg importDoneMsg) tea.Cmd {
 		}
 	}
 	if len(msg.issues) > 0 {
-		lines = append(lines, "", fmt.Sprintf("跳过 %d 条：", len(msg.issues)))
+		if len(savedURLs) > 0 || msg.fromNetwork {
+			lines = append(lines, "")
+		}
+		lines = append(lines, fmt.Sprintf("跳过 %d 条：", len(msg.issues)))
 		for _, issue := range msg.issues {
 			lines = append(lines, wrapPrefixed("  - ", sourceIssueText(issue), 84)...)
 		}
@@ -369,11 +451,23 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 	total, enabled, unsupported := a.catalog.Counts()
 	issues := len(a.catalog.Issues)
 	head := styleHead.Render("书源") + styleDim.Render(fmt.Sprintf("  %d 条 · 启用 %d · 不兼容 %d", total, enabled, unsupported))
+	visible := s.filteredSourceIndices(a)
 	var info string
-	if issues > 0 {
+	switch {
+	case s.testing:
+		info = styleWarn.Render(fmt.Sprintf("  正在测试书源 %d/%d…  按 Esc 停止", s.testDone, s.testTotal))
+	case s.filtering:
+		info = styleFocusLabel.Render(fmt.Sprintf("  过滤: %s_  （匹配 %d/%d）", s.filter, len(visible), len(a.catalog.Entries))) + styleDim.Render("  Enter 保留  Esc 清除")
+	case s.filter != "":
+		info = styleWarn.Render(fmt.Sprintf("  过滤: %s  （匹配 %d/%d）", s.filter, len(visible), len(a.catalog.Entries)))
+		info += styleDim.Render("  / 修改  Esc 清除")
+		if issues > 0 {
+			info += styleWarn.Render(fmt.Sprintf("  · %d 个问题", issues))
+		}
+	case issues > 0:
 		info = styleWarn.Render(fmt.Sprintf("  ! %d 个书源问题 · 按 v 查看完整原因 · 目录: %s", issues, a.sourceDir))
-	} else {
-		info = styleDim.Render("  source: " + a.sourceDir + "  ·  Enter 用选中的书源搜索")
+	default:
+		info = styleDim.Render("  source: " + a.sourceDir + "  ·  / 过滤  ·  Enter 用选中的书源搜索")
 	}
 	lines := []string{truncate(head, width), truncate(info, width)}
 	if len(a.catalog.Entries) == 0 {
@@ -381,8 +475,8 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 			"source 目录里还没有可用的书源文件。",
 			"",
 			"  • 把 Legado 书源 JSON（单个对象或数组）放进 source 目录，然后按 r 重扫。",
-			"  • 也可以按 i 从本地文件或 URL 手动导入。",
-			"  • 按 o 可以直接打开 source 目录；程序不会改写或删除其中的文件。",
+			"  • 也可以按 i 从本地文件或 http(s) 网络链接手动导入。",
+			"  • 按 o 可以直接打开 source 目录；只有测试书源时才会按结果清理其中的文件。",
 			"",
 			"  书源目录: "+a.sourceDir,
 		)
@@ -393,12 +487,20 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		}, len(lines)+1, width))
 		return clipLines(lines, width, bodyHeight)
 	}
+	if len(visible) == 0 {
+		lines = append(lines, "", fmt.Sprintf("没有匹配过滤条件“%s”的书源。", s.filter), "", "按 / 修改过滤词，按 Esc 清除过滤。")
+		lines = append(lines, "", a.renderBar([]barButton{
+			{label: "修改过滤", hint: "/", action: "/", primary: true},
+			{label: "清除过滤", hint: "Esc", action: "esc"},
+			{label: "导入书源", hint: "i", action: "i"},
+		}, len(lines)+1, width))
+		return clipLines(lines, width, bodyHeight)
+	}
 	idx, ok := a.selectedSource()
 	if !ok {
 		return clipLines(lines, width, bodyHeight)
 	}
 	entry := a.catalog.Entries[idx]
-	state, _ := a.st.GetSourceState(entry.Source.BookSourceURL)
 	stateText := "启用"
 	if !entry.Enabled {
 		stateText = "禁用"
@@ -414,7 +516,7 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		capability += " — 无已知限制"
 	}
 	detail := []string{
-		fmt.Sprintf("%s  ·  %s  ·  来源: %s  ·  Cookie %d 条", entry.Source.BookSourceName, stateText, origin, len(state.Cookies)),
+		fmt.Sprintf("%s  ·  %s  ·  来源: %s", entry.Source.BookSourceName, stateText, origin),
 		"URL: " + entry.Source.BookSourceURL,
 		capability,
 	}
@@ -438,12 +540,12 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 			label += "  (" + item.Source.BookSourceGroup + ")"
 		}
 		if selected {
-			return fillSelected(label, true, rowWidth)
+			return fillSelected(rowPrefix(true)+label, true, rowWidth)
 		}
 		if !item.Enabled {
-			return styleDim.Render(truncate(label, rowWidth))
+			return styleDim.Render(truncate(rowPrefix(false)+label, rowWidth))
 		}
-		return fillSelected(label, false, rowWidth)
+		return fillSelected(rowPrefix(false)+label, false, rowWidth)
 	}
 	wrappedDetail := func(colWidth int) []string {
 		var out []string
@@ -470,7 +572,7 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		} else {
 			buttons = append(buttons, barButton{label: "启用", hint: "Space", action: "space"})
 		}
-		buttons = append(buttons, barButton{label: "Cookie", hint: "c", action: "c"})
+		buttons = append(buttons, barButton{label: "测试书源", hint: "t", action: "t"})
 		if entry.Manual {
 			buttons = append(buttons, barButton{label: "删除", hint: "x", action: "x"})
 		}
@@ -478,6 +580,7 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 			barButton{label: "导入", hint: "i", action: "i"},
 			barButton{label: "重扫", hint: "r", action: "r"},
 			barButton{label: "目录", hint: "o", action: "o"},
+			barButton{label: "复制URL", hint: "y", action: "y"},
 		)
 		if len(a.catalog.Issues) > 0 {
 			buttons = append(buttons, barButton{label: "问题", hint: "v", action: "v"})
@@ -499,10 +602,22 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		if rowsHeight < 1 {
 			rowsHeight = 1
 		}
-		start, end := window(len(a.catalog.Entries), idx, rowsHeight)
+		pos := 0
+		for i, entryIdx := range visible {
+			if entryIdx == idx {
+				pos = i
+				break
+			}
+		}
+		start, end := window(len(visible), pos, rowsHeight)
+		if len(visible) > rowsHeight {
+			pos := fmt.Sprintf("  · 显示 %d-%d / %d", start+1, end, len(visible))
+			lines[0] = truncate(head, maxInt(1, width-displayWidth(pos))) + styleDim.Render(pos)
+		}
 		leftLines := make([]string, 0, rowsHeight)
 		for i := start; i < end; i++ {
-			leftLines = append(leftLines, rowFor(i, leftWidth, i == idx))
+			entryIdx := visible[i]
+			leftLines = append(leftLines, rowFor(entryIdx, leftWidth, entryIdx == idx))
 		}
 		for len(leftLines) < rowsHeight {
 			leftLines = append(leftLines, "")
@@ -511,7 +626,8 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 		base := len(lines)
 		for i := 0; i < rowsHeight; i++ {
 			if i < end-start {
-				a.markHit(0, base+i, leftWidth, hitTarget{kind: hitSource, key: a.catalog.Entries[start+i].Source.BookSourceURL})
+				entryIdx := visible[start+i]
+				a.markHit(0, base+i, leftWidth, hitTarget{kind: hitSource, key: a.catalog.Entries[entryIdx].Source.BookSourceURL})
 			}
 			rightPart := strings.Repeat(" ", rightWidth)
 			if i < len(rightLines) {
@@ -527,10 +643,22 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 	if listHeight < 1 {
 		listHeight = 1
 	}
-	start, end := window(len(a.catalog.Entries), idx, listHeight)
+	pos := 0
+	for i, entryIdx := range visible {
+		if entryIdx == idx {
+			pos = i
+			break
+		}
+	}
+	start, end := window(len(visible), pos, listHeight)
+	if len(visible) > listHeight {
+		pos := fmt.Sprintf("  · 显示 %d-%d / %d", start+1, end, len(visible))
+		lines[0] = truncate(head, maxInt(1, width-displayWidth(pos))) + styleDim.Render(pos)
+	}
 	for i := start; i < end; i++ {
-		a.markHit(0, len(lines), width, hitTarget{kind: hitSource, key: a.catalog.Entries[i].Source.BookSourceURL})
-		lines = append(lines, rowFor(i, width, i == idx))
+		entryIdx := visible[i]
+		a.markHit(0, len(lines), width, hitTarget{kind: hitSource, key: a.catalog.Entries[entryIdx].Source.BookSourceURL})
+		lines = append(lines, rowFor(entryIdx, width, entryIdx == idx))
 	}
 	for len(lines) < 2+listHeight {
 		lines = append(lines, "")
@@ -542,10 +670,16 @@ func (s *sourcesModel) view(a *App, width, bodyHeight int) []string {
 }
 
 func (s *sourcesModel) hints(a *App) (string, string) {
+	if a.sources.filtering {
+		return "输入过滤词   Enter 保留过滤   Esc 清除过滤", "Enter 保留   Esc 清除"
+	}
+	if a.sources.filter != "" {
+		return "/ 修改过滤   Esc 清除过滤   i 导入   r 重扫   ? 帮助", "/ 过滤   Esc 清除   ? 帮助"
+	}
 	idx, ok := a.selectedSource()
 	if !ok {
-		full := "i 导入书源   r 重扫   o 打开目录"
-		short := "i 导入   r 重扫   o 目录"
+		full := "/ 过滤   i 导入书源   r 重扫   o 打开目录"
+		short := "/ 过滤   i 导入   r 重扫"
 		if len(a.catalog.Issues) > 0 {
 			full += "   v 问题"
 			short += "   v 问题"
@@ -570,12 +704,14 @@ func (s *sourcesModel) hints(a *App) (string, string) {
 	} else {
 		add("Space 启用", "Space 启用")
 	}
-	add("c Cookie", "c Cookie")
+	add("t 测试书源", "t 测试")
+	add("y 复制 URL", "y 复制")
 	add("i 导入", "i 导入")
 	add("r 重扫", "r 重扫")
 	if entry.Manual {
 		add("x 删除", "x 删除")
 	}
+	add("/ 过滤", "/ 过滤")
 	add("o 打开目录", "")
 	if len(a.catalog.Issues) > 0 {
 		add("v 问题", "v 问题")

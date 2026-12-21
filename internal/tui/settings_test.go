@@ -192,6 +192,7 @@ func TestSettingsFormValidationDiscardResetAndSave(t *testing.T) {
 		t.Fatalf("R did not open reset confirmation: %+v", h.app.overlay)
 	}
 	assertContains(t, h.plainView(), "恢复默认设置")
+	h.press("tab")
 	h.press("enter")
 	if h.app.overlay != nil || !h.app.settings.dirty {
 		t.Fatalf("reset state: overlay=%v dirty=%v", h.app.overlay, h.app.settings.dirty)

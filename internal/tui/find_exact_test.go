@@ -162,6 +162,7 @@ func TestLargeResultSetFoldsAndExpands(t *testing.T) {
 	h.resize(120, 36)
 
 	// x unfolds the list, showing everything plus a way back.
+	h.press("tab")
 	h.press("x")
 	if got := len(bookRows(f)); got != 45 {
 		t.Fatalf("rows after expanding = %d, want 45", got)
@@ -224,9 +225,7 @@ func TestExactSearchBarButtonWorksWhileTyping(t *testing.T) {
 	h.resize(120, 36)
 	h.typeText("甲书")
 	h.drainSearch(h.press("enter"))
-	// Search finished with results; force focus back to the box to check the
-	// button path.
-	h.press("/")
+	// Focus stays in the keyword box after results arrive; check the button path.
 	if h.app.find.focus != findFocusInput {
 		t.Fatalf("focus = %v", h.app.find.focus)
 	}

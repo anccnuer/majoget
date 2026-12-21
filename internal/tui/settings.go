@@ -3,6 +3,8 @@ package tui
 import (
 	"fmt"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -22,19 +24,20 @@ type settingField struct {
 	key   string
 	label string
 	kind  settingKind
+	desc  string
 }
 
 var settingFields = []settingField{
-	{"outputDir", "输出目录", settingText},
-	{"defaultTXT", "默认格式 TXT", settingToggle},
-	{"defaultEPUB", "默认格式 EPUB", settingToggle},
-	{"proxy", "代理", settingText},
-	{"sourceConcurrency", "每源并发数", settingNumber},
-	{"httpTimeoutSec", "HTTP 超时（秒）", settingNumber},
-	{"embedImages", "嵌入正文图片", settingToggle},
-	{"embedCover", "嵌入封面", settingToggle},
-	{"txtBOM", "TXT 写入 BOM", settingToggle},
-	{"imageMaxMiB", "单图上限（MiB）", settingNumber},
+	{"outputDir", "输出目录", settingText, "下载导出文件的默认保存目录；确认面板里可以临时改单次任务。"},
+	{"defaultTXT", "默认格式 TXT", settingToggle, "新任务默认勾选 TXT 格式；至少保留一种默认格式。"},
+	{"defaultEPUB", "默认格式 EPUB", settingToggle, "新任务默认勾选 EPUB 3 格式；至少保留一种默认格式。"},
+	{"proxy", "代理", settingText, "http/https/socks5/socks5h 代理；留空则跟随系统环境变量。"},
+	{"sourceConcurrency", "每源并发数", settingNumber, "单个书源同时发出的请求数（1-8）；越大越快，也更容易被站点限流。"},
+	{"httpTimeoutSec", "HTTP 超时（秒）", settingNumber, "单次网络请求的超时时间（5-180 秒）。"},
+	{"embedImages", "嵌入正文图片", settingToggle, "EPUB 导出时把正文插图打包进去；TXT 不包含图片。"},
+	{"embedCover", "嵌入封面", settingToggle, "EPUB 导出时抓取并嵌入封面图。"},
+	{"txtBOM", "TXT 写入 BOM", settingToggle, "给 TXT 文件加 UTF-8 BOM，兼容一些老阅读软件。"},
+	{"imageMaxMiB", "单图上限（MiB）", settingNumber, "单张图片允许的最大体积（1-64 MiB）；超过会跳过并给出警告。"},
 }
 
 type settingsModel struct {
@@ -160,6 +163,68 @@ func (s *settingsModel) adjustNumber(delta int) {
 	s.markDirty()
 }
 
+// applyNumberText sets a numeric field from typed text and validates the
+// same range as the +/- controls.
+func (s *settingsModel) applyNumberText(key, value string) error {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return fmt.Errorf("请输入整数")
+	}
+	switch key {
+	case "sourceConcurrency":
+		if n < 1 || n > 8 {
+			return fmt.Errorf("每源并发数必须在 1 到 8 之间")
+		}
+		s.draft.SourceConcurrency = n
+	case "httpTimeoutSec":
+		if n < 5 || n > 180 {
+			return fmt.Errorf("HTTP 超时必须在 5 到 180 秒之间")
+		}
+		s.draft.HTTPTimeoutSec = n
+	case "imageMaxMiB":
+		if n < 1 || n > 64 {
+			return fmt.Errorf("单图上限必须在 1 到 64 MiB 之间")
+		}
+		s.draft.ImageMaxMiB = n
+	default:
+		return fmt.Errorf("未知数值字段")
+	}
+	s.clearFieldError(key)
+	s.markDirty()
+	return nil
+}
+
+func (s *settingsModel) fieldValue(key string) string {
+	value := settingValueText(s.draft, key)
+	if value == "（未设置，使用系统环境）" {
+		return ""
+	}
+	return value
+}
+
+// ensureWritableDir makes sure the configured output directory can actually be
+// created and written before saving settings.
+func ensureWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("路径不是目录")
+	}
+	file, err := os.CreateTemp(dir, ".legado-write-test-*")
+	if err != nil {
+		return err
+	}
+	name := file.Name()
+	_ = file.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
 func validateSettings(draft config.Settings) (string, error) {
 	if strings.TrimSpace(draft.OutputDir) == "" {
 		return "outputDir", fmt.Errorf("输出目录不能为空")
@@ -207,6 +272,11 @@ func (s *settingsModel) save(a *App) error {
 		s.errors[field] = err.Error()
 		s.formError = err.Error()
 		return err
+	}
+	if err := ensureWritableDir(strings.TrimSpace(s.draft.OutputDir)); err != nil {
+		s.errors["outputDir"] = "输出目录不可写: " + err.Error()
+		s.formError = s.errors["outputDir"]
+		return fmt.Errorf("%s", s.formError)
 	}
 	if err := config.Save(a.paths, s.draft); err != nil {
 		s.formError = "保存配置文件失败: " + err.Error()
@@ -265,6 +335,17 @@ func (a *App) updateSettings(msg tea.KeyMsg) tea.Cmd {
 			a.openInputOverlay("setting:"+field.key, "编辑"+field.label, label, initial, false)
 		} else if field.kind == settingToggle {
 			s.toggle()
+		} else if field.kind == settingNumber {
+			label := field.label
+			switch field.key {
+			case "sourceConcurrency":
+				label = "每源并发数（1-8）:"
+			case "httpTimeoutSec":
+				label = "HTTP 超时秒数（5-180）:"
+			case "imageMaxMiB":
+				label = "单图上限 MiB（1-64）:"
+			}
+			a.openInputOverlay("setting:number:"+field.key, "编辑"+field.label, label, s.fieldValue(field.key), false)
 		}
 	case "left", "-", "_":
 		if field.kind == settingNumber {
@@ -279,10 +360,19 @@ func (a *App) updateSettings(msg tea.KeyMsg) tea.Cmd {
 			a.setNotice("err", "设置校验失败: "+err.Error())
 		}
 	case "R":
-		a.openConfirmOverlay("resetSettings", "恢复默认设置", []string{
+		a.openDangerConfirmOverlay("resetSettings", "恢复默认设置", []string{
 			"把所有设置字段恢复为默认值？",
 			"这只会修改当前草稿；按 s 保存后才会写入配置。",
 		}, "", 0, false)
+	case "y":
+		label := field.label
+		a.copyValue(label, s.fieldValue(field.key))
+	case "O":
+		if err := a.openPath(strings.TrimSpace(s.draft.OutputDir)); err != nil {
+			a.setNotice("err", "无法打开输出目录: "+err.Error()+"；路径: "+s.draft.OutputDir)
+		} else {
+			a.setNotice("ok", "已请求打开输出目录: "+s.draft.OutputDir)
+		}
 	case "o":
 		if err := a.openPath(a.sourceDir); err != nil {
 			a.setNotice("err", "无法打开书源目录: "+err.Error()+"；路径: "+a.sourceDir)
@@ -348,9 +438,9 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 		title += styleDim.Render("   已保存")
 	}
 	lines := []string{title, ""}
-	fieldRows := bodyHeight - 8 // title, blank, blank, path footer (4), action bar
-	if fieldRows < 3 {
-		fieldRows = 3
+	fieldRows := bodyHeight - 9 // title, blank, desc, blank, path footer (4), action bar
+	if fieldRows < 2 {
+		fieldRows = 2
 	}
 	start, end := window(len(settingFields), s.cursor, fieldRows)
 	for i := start; i < end; i++ {
@@ -377,17 +467,35 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 	for len(lines) < 2+fieldRows {
 		lines = append(lines, "")
 	}
+	desc := ""
+	if s.cursor >= 0 && s.cursor < len(settingFields) {
+		desc = settingFields[s.cursor].desc
+	}
+	if desc != "" {
+		lines = append(lines, styleHelp.Render(truncate("说明: "+desc, width)))
+	}
 	lines = append(lines, "")
 	footer := []string{"书源目录: " + a.sourceDir, "配置文件: " + a.paths.ConfigFile, "数据文件: " + a.paths.DBFile, "缓存目录: " + a.paths.CacheDir}
+	pathValues := []string{a.sourceDir, a.paths.ConfigFile, a.paths.DBFile, a.paths.CacheDir}
 	if s.formError != "" {
 		footer[0] = "! " + s.formError
 		lines = append(lines, styleErr.Render(truncate(footer[0], width)))
-		lines = append(lines, styleDim.Render(truncate("书源目录: "+a.sourceDir, width)))
-		lines = append(lines, styleDim.Render(truncate("数据文件: "+a.paths.DBFile, width)))
-		lines = append(lines, styleDim.Render(truncate("缓存目录: "+a.paths.CacheDir, width)))
-	} else {
-		for _, line := range footer {
+		for i, line := range []string{"书源目录: " + a.sourceDir, "数据文件: " + a.paths.DBFile, "缓存目录: " + a.paths.CacheDir} {
+			row := len(lines)
 			lines = append(lines, styleDim.Render(truncate(line, width)))
+			value := pathValues[i+1]
+			if value != "" {
+				a.markHit(0, row, width, hitTarget{kind: hitCopyPath, key: value})
+			}
+		}
+	} else {
+		for i, line := range footer {
+			row := len(lines)
+			lines = append(lines, styleDim.Render(truncate(line, width)))
+			value := pathValues[i]
+			if value != "" {
+				a.markHit(0, row, width, hitTarget{kind: hitCopyPath, key: value})
+			}
 		}
 	}
 	// Footer paths may exceed the body by one line on very small terminals;
@@ -395,6 +503,7 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 	lines = append(lines, a.renderBar([]barButton{
 		{label: "编辑 / 切换", hint: "Enter", action: "enter", primary: true},
 		{label: "保存", hint: "s", action: "s"},
+		{label: "复制值", hint: "y", action: "y"},
 		{label: "恢复默认", hint: "R", action: "R"},
 		{label: "书源目录", hint: "o", action: "o"},
 		{label: "返回", hint: "Esc", action: "esc"},
@@ -403,6 +512,6 @@ func (s *settingsModel) view(a *App, width, bodyHeight int) []string {
 }
 
 func (s *settingsModel) hints(a *App) (string, string) {
-	return "↑↓ 选择字段   Enter 编辑/切换   ←→ 调整数值   s 保存   R 恢复默认   o 打开书源目录   Esc 返回   ? 帮助",
-		"Enter 编辑   s 保存   R 默认   Esc 返回   ? 帮助"
+	return "↑↓ 选择字段   Enter 编辑/切换   ←→ 调整数值   s 保存   R 恢复默认   y 复制值   o 打开书源目录   O 打开输出目录   Esc 返回   ? 帮助",
+		"Enter 编辑   s 保存   R 默认   y 复制   Esc 返回   ? 帮助"
 }

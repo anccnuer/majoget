@@ -127,36 +127,6 @@ func (j *Jar) Cookies(u *url.URL) []*http.Cookie {
 	return out
 }
 
-// SetRaw adds cookies from a manually entered "name=value; name2=value2"
-// header for the given page URL, as copied from a browser.
-func (j *Jar) SetRaw(pageURL, cookieHeader string) error {
-	parsed, err := url.Parse(strings.TrimSpace(pageURL))
-	if err != nil || parsed.Host == "" {
-		return fmt.Errorf("无效的 URL: %q", pageURL)
-	}
-	now := time.Now().AddDate(1, 0, 0)
-	var cookies []*http.Cookie
-	for _, part := range strings.Split(cookieHeader, ";") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		name, value, ok := strings.Cut(part, "=")
-		if !ok || strings.TrimSpace(name) == "" {
-			continue
-		}
-		cookies = append(cookies, &http.Cookie{
-			Name: strings.TrimSpace(name), Value: strings.TrimSpace(value),
-			Path: "/", Expires: now,
-		})
-	}
-	if len(cookies) == 0 {
-		return fmt.Errorf("Cookie 内容为空或格式不正确")
-	}
-	j.SetCookies(parsed, cookies)
-	return nil
-}
-
 func (j *Jar) Records() []CookieRecord {
 	j.mu.Lock()
 	defer j.mu.Unlock()

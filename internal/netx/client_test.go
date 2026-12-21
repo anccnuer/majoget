@@ -129,7 +129,7 @@ func TestFetchLimitsAndHTTPErrors(t *testing.T) {
 	}
 }
 
-func TestJarPersistenceAndRawCookies(t *testing.T) {
+func TestJarPersistence(t *testing.T) {
 	jar := NewJar()
 	base, _ := url.Parse("https://example.com/a/b")
 	jar.SetCookies(base, []*http.Cookie{
@@ -137,9 +137,6 @@ func TestJarPersistenceAndRawCookies(t *testing.T) {
 		{Name: "scoped", Value: "2", Path: "/a"},
 		{Name: "secure", Value: "3", Path: "/", Secure: true},
 	})
-	if err := jar.SetRaw("https://example.com/", "manual=value; other=x"); err != nil {
-		t.Fatal(err)
-	}
 	records := jar.Records()
 	reloaded := NewJar()
 	reloaded.Load(records)
@@ -149,7 +146,7 @@ func TestJarPersistenceAndRawCookies(t *testing.T) {
 	for _, cookie := range reloaded.Cookies(httpURL) {
 		names[cookie.Name] = true
 	}
-	if !names["root"] || !names["scoped"] || !names["manual"] || names["secure"] {
+	if !names["root"] || !names["scoped"] || names["secure"] {
 		t.Fatalf("cookies for http = %+v", names)
 	}
 	httpsURL, _ := url.Parse("https://example.com/a/b")

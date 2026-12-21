@@ -143,7 +143,7 @@ func TestMouseTabsAndSearchResults(t *testing.T) {
 
 	h.typeText("书")
 	h.drainSearch(h.press("enter"))
-	if h.app.find.focus != findFocusList {
+	if h.app.find.focus != findFocusInput {
 		t.Fatalf("focus after search = %v", h.app.find.focus)
 	}
 
@@ -411,9 +411,9 @@ func TestMouseInputDialogSurvivesOutsideClick(t *testing.T) {
 	h.resize(100, 30)
 	h.press("esc")
 	h.press("3")
-	h.press("c")
-	if h.app.overlay == nil || h.app.overlay.id != "cookie" {
-		t.Fatalf("cookie dialog missing: %+v", h.app.overlay)
+	h.press("i")
+	if h.app.overlay == nil || h.app.overlay.id != "import" {
+		t.Fatalf("import dialog missing: %+v", h.app.overlay)
 	}
 	// An input dialog holds typed data, so a stray outside click must not
 	// discard it; only Esc or the buttons do.
@@ -421,10 +421,10 @@ func TestMouseInputDialogSurvivesOutsideClick(t *testing.T) {
 	if h.app.overlay == nil {
 		t.Fatal("outside click must not discard a text input dialog")
 	}
-	h.typeText("sid=1")
+	h.typeText("sources.json")
 	h.press("enter")
 	if h.app.overlay != nil {
-		t.Fatalf("Enter did not submit the cookie dialog: %+v", h.app.overlay)
+		t.Fatalf("Enter did not submit the import dialog: %+v", h.app.overlay)
 	}
 }
 

@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 	updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id);
+CREATE TABLE IF NOT EXISTS search_history (
+	query TEXT PRIMARY KEY,
+	used_at INTEGER NOT NULL
+);
 `
 
 func Open(path string) (*Store, error) {

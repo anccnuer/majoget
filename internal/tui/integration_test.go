@@ -160,6 +160,7 @@ func TestEndToEndScopedSearchDownloadFrozenOptionsAndOpenFolder(t *testing.T) {
 	if h.app.overlay == nil || h.app.overlay.id != "deleteTask" {
 		t.Fatalf("delete confirmation missing: %+v", h.app.overlay)
 	}
+	h.press("tab")
 	h.press("enter")
 	if _, err := h.st.GetTask(created.ID); err == nil {
 		t.Fatal("task record still exists after UI delete")

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -186,6 +185,8 @@ func (h *harness) press(key string) tea.Cmd {
 		return h.send(tea.KeyMsg{Type: tea.KeyCtrlE})
 	case "ctrl+r":
 		return h.send(tea.KeyMsg{Type: tea.KeyCtrlR})
+	case "ctrl+t":
+		return h.send(tea.KeyMsg{Type: tea.KeyCtrlT})
 	case "ctrl+u":
 		return h.send(tea.KeyMsg{Type: tea.KeyCtrlU})
 	case "ctrl+c":
@@ -309,7 +310,7 @@ func insertTestTask(t *testing.T, h *harness, name, status string, mutate func(*
 	if err := h.st.InsertTask(task); err != nil {
 		t.Fatal(err)
 	}
-	h.send(tickMsg(time.Now()))
+	h.app.refreshTasks()
 	return task
 }
 

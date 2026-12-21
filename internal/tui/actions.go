@@ -1,9 +1,12 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"legado-tui/internal/store"
 )
 
 // submitOverlayInput resolves text-input dialogs. Validation failures keep the
@@ -18,18 +21,7 @@ func (a *App) submitOverlayInput(o *overlay, value string) tea.Cmd {
 		}
 		a.closeOverlay()
 		a.setNotice("", "正在读取书源: "+value)
-		return importCmd(value)
-	case "cookie":
-		if strings.TrimSpace(value) == "" {
-			o.errorText = "Cookie 不能为空"
-			return nil
-		}
-		if err := a.saveSourceCookie(o.payload, value); err != nil {
-			o.errorText = err.Error()
-			return nil
-		}
-		a.closeOverlay()
-		a.setNotice("ok", "Cookie 已保存；之后的搜索和新任务会使用它")
+		return importCmd(value, a.savedSettings)
 	case "range":
 		if err := a.submitRange(value); err != nil {
 			o.errorText = err.Error()
@@ -46,7 +38,30 @@ func (a *App) submitOverlayInput(o *overlay, value string) tea.Cmd {
 		a.settings.applyText(o.id, value)
 		a.settings.markDirty()
 		a.closeOverlay()
+	case "sheet:outputDir":
+		value = strings.TrimSpace(value)
+		if value == "" {
+			o.errorText = "输出目录不能为空"
+			return nil
+		}
+		draft := a.currentDraft()
+		if draft == nil || draft.Sheet == nil {
+			a.closeOverlay()
+			return nil
+		}
+		draft.Sheet.OutputDir = value
+		draft.Sheet.Err = ""
+		a.overlay = &overlay{kind: overlayDownload, id: "download"}
 	default:
+		if strings.HasPrefix(o.id, "setting:number:") {
+			key := strings.TrimPrefix(o.id, "setting:number:")
+			if err := a.settings.applyNumberText(key, value); err != nil {
+				o.errorText = err.Error()
+				return nil
+			}
+			a.closeOverlay()
+			return nil
+		}
 		a.closeOverlay()
 	}
 	return nil
@@ -61,6 +76,28 @@ func (a *App) resolveConfirm(o *overlay) tea.Cmd {
 		a.closeOverlay()
 		if err := a.deleteManualSource(o.payload); err != nil {
 			a.setNotice("err", "删除书源失败: "+err.Error())
+		}
+	case "clearDoneTasks":
+		a.closeOverlay()
+		removed := 0
+		var firstErr error
+		for _, task := range a.tasks {
+			if task.Status != store.TaskDone {
+				continue
+			}
+			if err := a.manager.DeleteTask(task.ID); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			removed++
+		}
+		a.refreshTasks()
+		if firstErr != nil {
+			a.setNotice("warn", fmt.Sprintf("已移除 %d 个已完成任务，另有清理失败: %s", removed, firstErr.Error()))
+		} else {
+			a.setNotice("ok", fmt.Sprintf("已移除 %d 个已完成任务记录；已导出的 TXT/EPUB 文件没有被删除", removed))
 		}
 	case "deleteTask":
 		a.closeOverlay()
@@ -82,6 +119,9 @@ func (a *App) resolveConfirm(o *overlay) tea.Cmd {
 			return nil
 		}
 		a.enterScopedSearch(o.payload)
+	case "testSources":
+		a.closeOverlay()
+		return a.startSourceTest()
 	case "resetSettings":
 		a.closeOverlay()
 		a.settings.resetDraft(a.paths)
@@ -179,7 +219,9 @@ func helpLines(section sectionID) []string {
 		"  ?          打开本帮助（找书关键词输入框聚焦时，1-4、?、q 会作为文字输入，先按 Tab 或 Esc 离开输入框）",
 		"  q          退出；有运行中任务或未保存设置时先确认",
 		"  Ctrl+C     立即退出；任务进度会保存为暂停",
-		"  Esc        关闭弹层 > 取消当前操作 > 离开输入框 > 从书籍页返回",
+		"  !          查看最近的消息记录（完整错误、警告和操作提示）",
+		"  y          复制当前选中项的路径/URL/详情内容（设置页复制字段值，详情弹层复制全部）",
+		"  Esc        关闭弹层 > 取消当前操作 > 离开输入框 > 子页面返回",
 		"",
 		"鼠标",
 		"  左键       点顶部标签切页；点列表行选中，再点一次打开/激活",
@@ -196,13 +238,20 @@ func helpLines(section sectionID) []string {
 			"找书",
 			"  Enter      输入框聚焦：搜索；结果列表聚焦：打开选中的书（也可再点一次选中的行）",
 			"  Tab       切换输入框与结果列表；结果列表按 / 回到输入框",
+			"  ↑ / ↓      输入框聚焦时调出最近搜索历史（↓ 回到当前草稿/结果列表）",
 			"  ↓          输入框聚焦且有结果时可进入结果列表",
+			"  直接打字   结果列表聚焦时输入非快捷键字符会回到输入框并开始新搜索",
+			"  /          结果列表按 / 回到输入框；弹层里按 / 过滤选项或内容",
+			"  y          复制选中书籍的详情页地址（没有则复制书源地址）",
+			"  t / Ctrl+T 只重试失败或已停止的书源，保留已完成的结果",
+			"  Esc        搜索中停止等待；结果列表回到输入框；输入框失焦",
 			"  Ctrl+E     精准匹配开关：只保留书名或作者与关键词完全一致的结果",
 			"             只重新过滤已有结果，不会重新搜索；关掉就全部恢复",
 			"  x          展开/收起当前书源被折叠的结果（也可点“还有 N 本”那一行）",
 			"  Ctrl+F     选择搜索范围（全部已启用或单个书源）；点范围那行也一样",
 			"  v          查看每个来源的搜索状态、结果数和完整错误",
 			"  Esc        搜索中先停止等待；否则让输入框失焦",
+			"  选择器     范围选择、换源选择支持按 / 输入关键词过滤",
 			"",
 			"结果按书合并：书名和作者都相同的来自多个书源的结果只占一行，",
 			"  行尾的 [N 个源] 就是有几个书源有这本书；列表上方一行显示",
@@ -234,29 +283,38 @@ func helpLines(section sectionID) []string {
 			"  p          暂停运行中/排队中的任务（可继续）",
 			"  x          取消运行中/排队中的任务（可继续）",
 			"  r          继续已暂停/已取消的任务；失败任务重试失败章节或重新导出",
-			"  Enter      查看完整错误、失败章节、导出警告和输出路径",
+			"  Enter      查看完整错误、失败章节、导出警告、当前章节和输出路径",
 			"  o          打开输出文件所在文件夹",
-			"  d          移除已完成/失败/已取消的任务记录（会确认；不删除已导出文件）",
+			"  y          复制输出路径（尚无输出时复制书籍/书源地址）",
+			"  f          切换筛选：全部 → 进行中/排队 → 需要处理 → 已完成",
+			"  C          清理全部已完成任务记录（需确认；不删除已导出文件）",
+			"  d          移除已完成/失败/已取消的任务记录（需确认；不删除已导出文件）",
+			"  Esc        有筛选时先清除筛选；否则返回找书页",
 		)
 	case secSources:
 		lines = append(lines,
 			"书源",
 			"  Enter      用选中的书源搜索；已禁用时会先询问是否启用",
 			"  Space      启用/禁用（重扫和重启后保留）",
-			"  c          设置 Cookie   i 导入文件或 URL   r 重扫 source 目录",
+			"  t          测试全部书源；不兼容或请求失败的会被删除（测试中按 Esc 停止）",
+			"  i          导入本地文件或 http(s) 链接   r 重扫 source 目录",
+			"  /          按名称/分组/状态/兼容性过滤书源；Esc 清除过滤",
+			"  y          复制选中书源的 URL",
 			"  v          查看全部书源问题（冲突、损坏文件、不支持的条目）",
 			"  o          打开 source 目录",
 			"  x          删除手动导入的书源（会确认）；目录书源请直接管理文件",
+			"  Esc        有过滤时先清除；否则返回找书页",
 		)
 	case secSettings:
 		lines = append(lines,
 			"设置",
-			"  ↑↓         选择字段",
-			"  Enter      编辑文本字段；切换开关",
+			"  ↑↓         选择字段；下方会显示当前字段的说明",
+			"  Enter      编辑文本/数值字段；切换开关",
 			"  ←→ / + -   调整数值字段",
+			"  y          复制当前字段的值（例如输出目录、代理地址）",
 			"  s          校验并保存；失败时错误显示在对应字段",
 			"  R          将草稿恢复为默认设置（需确认，保存后才生效）",
-			"  o          打开书源目录",
+			"  o / O      打开书源目录 / 输出目录；点击底部路径行可复制路径",
 			"  Esc        有修改时询问保存/放弃；无修改时返回上一个页面",
 		)
 	}

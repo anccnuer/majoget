@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,13 +156,16 @@ type findModel struct {
 	// expanded opens the whole deduplicated list beyond the preview cap.
 	expanded bool
 
-	gen          int
-	running      bool
-	pending      int
-	cancel       context.CancelFunc
-	ch           chan searchDoneMsg
-	autoFocus    bool
-	queryAtStart string
+	gen     int
+	running bool
+	pending int
+	cancel  context.CancelFunc
+	ch      chan searchDoneMsg
+	// history stores recent search keywords, newest first. historyIdx == -1
+	// means the input is showing the live draft rather than a history entry.
+	history      []string
+	historyIdx   int
+	historyDraft string
 	// activeQuery is the keyword the current groups were fetched with; the
 	// exact filter compares against it rather than against half-typed text.
 	activeQuery string
@@ -326,7 +330,37 @@ func (f *findModel) init() {
 	f.input = input
 	f.focus = findFocusInput
 	f.scope = scope{All: true}
-	f.drafts = map[string]*bookDraft{}
+	f.drafts = make(map[string]*bookDraft)
+	f.historyIdx = -1
+}
+
+// cycleHistory moves through saved search keywords. delta < 0 goes to older
+// entries (Up), delta > 0 returns towards the live draft (Down).
+func (f *findModel) cycleHistory(delta int) bool {
+	if len(f.history) == 0 {
+		return false
+	}
+	if f.historyIdx == -1 {
+		f.historyDraft = f.input.Value()
+	}
+	if delta < 0 {
+		if f.historyIdx < len(f.history)-1 {
+			f.historyIdx++
+		}
+	} else {
+		if f.historyIdx > 0 {
+			f.historyIdx--
+		} else if f.historyIdx == 0 {
+			f.historyIdx = -1
+		}
+	}
+	if f.historyIdx == -1 {
+		f.input.SetValue(f.historyDraft)
+	} else {
+		f.input.SetValue(f.history[f.historyIdx])
+	}
+	f.input.CursorEnd()
+	return true
 }
 
 func (f *findModel) onResize(width int) {
@@ -571,6 +605,9 @@ func (a *App) updateFindInput(msg tea.KeyMsg) tea.Cmd {
 		a.toggleExactSearch()
 		return nil
 	}
+	if key == "ctrl+t" {
+		return a.retryFailedSources()
+	}
 	switch key {
 	case "esc":
 		if f.running {
@@ -581,12 +618,26 @@ func (a *App) updateFindInput(msg tea.KeyMsg) tea.Cmd {
 		f.input.Blur()
 		return nil
 	case "enter":
+		// If the box still holds the query the current results were fetched
+		// with, Enter opens the selected book instead of re-running the same
+		// search. Editing the keyword makes Enter search again.
+		if !f.running && !f.scopeUnavailable(a) && len(f.visibleEntries()) > 0 &&
+			strings.TrimSpace(f.input.Value()) == strings.TrimSpace(f.activeQuery) {
+			return a.openSelectedBook()
+		}
 		return a.startSearch()
 	case "tab", "shift+tab":
 		f.focus = findFocusList
 		f.input.Blur()
 		return nil
+	case "up":
+		if f.cycleHistory(-1) {
+			return nil
+		}
 	case "down":
+		if f.historyIdx >= 0 && f.cycleHistory(1) {
+			return nil
+		}
 		if len(f.resultRows()) > 0 {
 			f.focus = findFocusList
 			f.input.Blur()
@@ -597,7 +648,7 @@ func (a *App) updateFindInput(msg tea.KeyMsg) tea.Cmd {
 	var cmd tea.Cmd
 	f.input, cmd = f.input.Update(msg)
 	if f.input.Value() != old {
-		f.autoFocus = false
+		f.historyIdx = -1
 	}
 	return cmd
 }
@@ -605,9 +656,30 @@ func (a *App) updateFindInput(msg tea.KeyMsg) tea.Cmd {
 func (a *App) updateFindList(msg tea.KeyMsg) tea.Cmd {
 	f := &a.find
 	key := msg.String()
-	if key == "esc" && f.running {
-		a.cancelSearch()
+	if key == "esc" {
+		if f.running {
+			a.cancelSearch()
+			return nil
+		}
+		// Esc from the result list returns to the keyword box, matching the
+		// "universal back" behavior on the other pages.
+		if f.searchableCount(a) > 0 && len(f.resultRows()) > 0 {
+			f.focus = findFocusInput
+			return f.input.Focus()
+		}
 		return nil
+	}
+	// Any printable key that is not a shortcut starts a fresh search from the
+	// list, so users do not have to press / before typing.
+	if msg.Type == tea.KeyRunes && !msg.Alt && len(msg.Runes) == 1 && key != "/" && key != "x" && key != "v" && key != "t" && key != "y" && key != "j" && key != "k" {
+		if f.searchableCount(a) == 0 {
+			return nil
+		}
+		f.focus = findFocusInput
+		f.historyIdx = -1
+		f.input.SetValue(string(msg.Runes))
+		f.input.CursorEnd()
+		return f.input.Focus()
 	}
 	rows := f.resultRows()
 	switch key {
@@ -622,6 +694,23 @@ func (a *App) updateFindList(msg tea.KeyMsg) tea.Cmd {
 		}
 	case "v":
 		f.openSourceStatusOverlay(a)
+	case "t":
+		return a.retryFailedSources()
+	case "y":
+		if entry, ok := f.selectedEntry(); ok {
+			match := entry.fastest()
+			label := "书籍地址"
+			value := strings.TrimSpace(match.Book.BookURL)
+			if value == "" {
+				label = "书源地址"
+				value = match.SourceURL
+			}
+			if value == "" {
+				label = "书名"
+				value = entry.Title
+			}
+			a.copyValue(label, value)
+		}
 	case "/", "tab", "shift+tab":
 		if f.searchableCount(a) == 0 {
 			return nil
@@ -707,7 +796,6 @@ func (a *App) resetSearchResults() {
 	f.gen++
 	f.running = false
 	f.pending = 0
-	f.autoFocus = false
 	f.groups = nil
 	f.books = nil
 	f.selectedKey = ""
@@ -743,6 +831,9 @@ func (f *findModel) openSourceStatusOverlay(a *App) {
 	if f.exact {
 		lines = append(lines, "", "精准匹配：开（只保留书名或作者与关键词完全一致的结果）")
 	}
+	if _, _, failed, stopped := f.sourceStats(); failed+stopped > 0 {
+		lines = append(lines, "", "未完成的失败源可按 t 重试，已完成的结果会保留。")
+	}
 	a.openDetailOverlay("sourceStatus", "来源状态", lines)
 }
 
@@ -761,10 +852,10 @@ func (a *App) startSearch() tea.Cmd {
 	gen := f.gen
 	f.running = false
 	f.pending = 0
-	f.autoFocus = false
 	f.lastErr = ""
 	f.selectedKey = ""
 	f.activeQuery = key
+	a.rememberQuery(key)
 
 	var entries []catalog.Entry
 	if !f.scope.All {
@@ -794,14 +885,45 @@ func (a *App) startSearch() tea.Cmd {
 	}
 	f.running = true
 	f.pending = len(entries)
-	f.autoFocus = true
-	f.queryAtStart = f.input.Value()
 	f.books = nil
 	f.expanded = false
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 	ch := make(chan searchDoneMsg, len(entries))
 	f.ch = ch
+	a.launchSearchRequests(ctx, entries, key, gen, ch)
+	a.setNotice("", "")
+	return waitSearchCmd(ch)
+}
+
+// rememberQuery records a successful/attempted search in both the session
+// history and the store so it survives restarts.
+func (f *findModel) rememberQuery(query string) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return
+	}
+	next := []string{query}
+	for _, item := range f.history {
+		if item != query {
+			next = append(next, item)
+		}
+	}
+	if len(next) > 50 {
+		next = next[:50]
+	}
+	f.history = next
+	f.historyIdx = -1
+}
+
+func (a *App) rememberQuery(query string) {
+	a.find.rememberQuery(query)
+	if a.st != nil {
+		_ = a.st.AddSearchHistory(query)
+	}
+}
+
+func (a *App) launchSearchRequests(ctx context.Context, entries []catalog.Entry, key string, gen int, ch chan<- searchDoneMsg) {
 	settings := a.savedSettings
 	st := a.st
 	for _, entry := range entries {
@@ -822,7 +944,72 @@ func (a *App) startSearch() tea.Cmd {
 			ch <- searchDoneMsg{gen: gen, sourceURL: url, books: books, err: err, duration: time.Since(start)}
 		}()
 	}
-	a.setNotice("", "")
+}
+
+// retryFailedSources re-runs only the sources that failed or were stopped,
+// keeping already-returned results intact.
+func (a *App) retryFailedSources() tea.Cmd {
+	f := &a.find
+	if f.running {
+		a.setNotice("warn", "搜索仍在进行中；按 Esc 停止后再重试失败书源")
+		return nil
+	}
+	key := strings.TrimSpace(f.activeQuery)
+	if key == "" {
+		key = strings.TrimSpace(f.input.Value())
+	}
+	if key == "" {
+		a.setNotice("warn", "还没有可重试的搜索")
+		return nil
+	}
+	var entries []catalog.Entry
+	retried := 0
+	for i := range f.groups {
+		group := &f.groups[i]
+		if group.State != groupFailed && group.State != groupStopped {
+			continue
+		}
+		retried++
+		group.State = groupRunning
+		group.Err = ""
+		group.Books = nil
+		group.Duration = 0
+		if a.catalog != nil {
+			if entry, ok := a.catalog.Find(group.SourceURL); ok && entry.Enabled && entry.Capability.Level != source.SupportUnsupported {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	if retried == 0 {
+		a.setNotice("", "没有失败或已停止的书源需要重试")
+		return nil
+	}
+	if len(entries) == 0 {
+		for i := range f.groups {
+			if f.groups[i].State == groupRunning {
+				f.groups[i].State = groupFailed
+				f.groups[i].Err = "书源已禁用或从列表中移除"
+			}
+		}
+		a.setNotice("warn", "失败的书源已不存在或已禁用，无法重试")
+		return nil
+	}
+	if f.cancel != nil {
+		f.cancel()
+		f.cancel = nil
+	}
+	f.gen++
+	gen := f.gen
+	f.running = true
+	f.pending = len(entries)
+	f.lastErr = ""
+	ctx, cancel := context.WithCancel(context.Background())
+	f.cancel = cancel
+	ch := make(chan searchDoneMsg, len(entries))
+	f.ch = ch
+	f.rebuildBooks()
+	a.launchSearchRequests(ctx, entries, key, gen, ch)
+	a.setNotice("", fmt.Sprintf("正在重试 %d 个失败/已停止的书源…", len(entries)))
 	return waitSearchCmd(ch)
 }
 
@@ -835,7 +1022,6 @@ func (a *App) cancelSearch() {
 	f.gen++
 	f.running = false
 	f.pending = 0
-	f.autoFocus = false
 	for i := range f.groups {
 		if f.groups[i].State == groupRunning {
 			f.groups[i].State = groupStopped
@@ -849,7 +1035,6 @@ func (a *App) onSearchDone(msg searchDoneMsg) tea.Cmd {
 	if msg.gen != f.gen || !f.running {
 		return nil
 	}
-	foundNew := false
 	for i := range f.groups {
 		group := &f.groups[i]
 		if group.SourceURL != msg.sourceURL {
@@ -868,16 +1053,7 @@ func (a *App) onSearchDone(msg searchDoneMsg) tea.Cmd {
 		group.State = groupDone
 		group.Books = msg.books
 		group.Err = ""
-		if len(msg.books) > 0 {
-			foundNew = true
-		}
 		break
-	}
-	if foundNew && f.autoFocus && a.section == secFind && f.currentBookKey == "" &&
-		f.focus == findFocusInput && f.input.Value() == f.queryAtStart {
-		f.focus = findFocusList
-		f.input.Blur()
-		f.autoFocus = false
 	}
 	f.rebuildBooks()
 	f.ensureSelection()
@@ -887,7 +1063,6 @@ func (a *App) onSearchDone(msg searchDoneMsg) tea.Cmd {
 	}
 	if f.pending == 0 {
 		f.running = false
-		f.autoFocus = false
 		if f.cancel != nil {
 			f.cancel()
 			f.cancel = nil
@@ -1342,6 +1517,14 @@ func (a *App) updateBook(msg tea.KeyMsg) tea.Cmd {
 		a.openInputOverlay("range", "按序号选择章节", "区间（例如 1-50,80-），只替换当前选择：", "", false)
 	case "g":
 		a.openInputOverlay("jump", "跳转章节", "输入序号或标题片段：", "", false)
+	case "y":
+		label := "书籍地址"
+		value := strings.TrimSpace(draft.Book.BookURL)
+		if value == "" {
+			label = "书源地址"
+			value = draft.SourceURL
+		}
+		a.copyValue(label, value)
 	case "enter", "d":
 		a.openDownloadSheet()
 	case "s":
@@ -1499,8 +1682,8 @@ func (s *downloadSheet) enabled(cursor int) bool {
 }
 
 func (s *downloadSheet) moveCursor(delta int) {
-	for step := 0; step < 4; step++ {
-		next := (s.Cursor + delta + 4) % 4
+	for step := 0; step < 5; step++ {
+		next := (s.Cursor + delta + 5) % 5
 		if s.enabled(next) {
 			s.Cursor = next
 			return
@@ -1545,6 +1728,8 @@ func (a *App) updateDownloadOverlay(msg tea.KeyMsg) tea.Cmd {
 				return nil
 			}
 			sheet.Images = !sheet.Images
+		case 4:
+			a.openInputOverlay("sheet:outputDir", "编辑输出目录", "输出目录（不能为空；只作用于本次任务）:", sheet.OutputDir, false)
 		}
 	case "enter":
 		return a.confirmDownloadSheet()
@@ -1621,9 +1806,18 @@ func (f *findModel) sheetLines(a *App, width int) []string {
 		{index: 3, checked: sheet.Images, label: "嵌入正文图片", disabled: !sheet.EPUB},
 	}))
 	// Show the full output directory by wrapping instead of truncating the tail.
-	lines = append(lines, wrapPrefixed("输出目录    ", valueOr(sheet.OutputDir, "（未设置）"), width)...)
+	// It is a real editable option: Space (or a click) opens the path editor.
+	outputPrefix := rowPrefix(sheet.Cursor == 4) + "输出目录    "
+	outputLines := wrapPrefixed(outputPrefix, valueOr(sheet.OutputDir, "（未设置）"), width)
+	for _, line := range outputLines {
+		a.markHit(0, len(lines), width, hitTarget{kind: hitSheetOption, index: 4})
+		if sheet.Cursor == 4 {
+			line = styleSelected.Render(truncate(line, width))
+		}
+		lines = append(lines, line)
+	}
 	lines = append(lines, styleDim.Render(truncate("说明        完成后在“下载”页查看进度；失败章节不会生成半成品。", width)))
-	lines = append(lines, styleDim.Render(truncate("            默认值来自设置页，本次改动只作用于这个任务。", width)))
+	lines = append(lines, styleDim.Render(truncate("            默认值来自设置页，本次改动只作用于这个任务；输出目录按 Space 编辑。", width)))
 	if sheet.Err != "" {
 		lines = append(lines, "", styleErr.Render(truncate("✗ "+sheet.Err, width)))
 	}
@@ -1647,6 +1841,15 @@ func (a *App) confirmDownloadSheet() tea.Cmd {
 	}
 	if !sheet.TXT && !sheet.EPUB {
 		sheet.Err = "至少选择一种导出格式（TXT 或 EPUB）"
+		return nil
+	}
+	outputDir := strings.TrimSpace(sheet.OutputDir)
+	if outputDir == "" {
+		sheet.Err = "输出目录不能为空；按 Space 编辑输出目录"
+		return nil
+	}
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		sheet.Err = "无法创建输出目录: " + err.Error()
 		return nil
 	}
 	if a.catalog == nil {
@@ -1682,7 +1885,7 @@ func (a *App) confirmDownloadSheet() tea.Cmd {
 	}
 	settings := a.savedSettings
 	options := &store.ExportOptions{
-		OutputDir: settings.OutputDir, TXTBOM: settings.TXTBOM,
+		OutputDir: outputDir, TXTBOM: settings.TXTBOM,
 		EmbedImages: settings.EmbedImages && sheet.EPUB && sheet.Images,
 		EmbedCover:  settings.EmbedCover && sheet.EPUB && sheet.Cover,
 		ImageMaxMiB: settings.ImageMaxMiB,
@@ -1809,7 +2012,7 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 		if row.isMore {
 			return styleDim.Render(truncate("  "+row.text, rowWidth))
 		}
-		return fillSelected("    "+row.text, selected, rowWidth)
+		return fillSelected("  "+rowPrefix(selected)+row.text, selected, rowWidth)
 	}
 
 	var emptyReason string
@@ -1881,6 +2084,21 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 			listLines = append(listLines, "")
 		}
 	}
+	if len(rows) > 0 && len(rows) > listHeight && len(header) > 0 {
+		pos := fmt.Sprintf("  显示 %d-%d / %d", start+1, end, len(rows))
+		if selectedIdx < 0 {
+			pos = fmt.Sprintf("  显示 1-%d / %d", end, len(rows))
+		}
+		// Put the window position on the scope line so the summary line keeps
+		// its fold/source counts intact.
+		lineIdx := 1
+		if len(header) <= lineIdx {
+			lineIdx = len(header) - 1
+		}
+		last := header[lineIdx]
+		last = truncate(last, maxInt(1, leftWidth-displayWidth(pos))) + styleDim.Render(pos)
+		header[lineIdx] = last
+	}
 	if len(rows) == 0 && listHeight > 0 {
 		empty := wrapPrefixed("  ", emptyReason, leftWidth)
 		if emptyReason == "" {
@@ -1909,11 +2127,19 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 		// The bar follows the focus: while the keyword box is active, Enter
 		// searches; once focus is on the results, Enter opens the selected book.
 		if f.focus == findFocusInput {
-			buttons := []barButton{
-				{label: "搜索", hint: "Enter", action: "search", primary: true},
-				{label: exactLabel, hint: "Ctrl+E", action: "ctrl+e"},
-				{label: "来源范围", hint: "Ctrl+F", action: "ctrl+f"},
+			primary := barButton{label: "搜索", hint: "Enter", action: "search", primary: true}
+			if !f.running && !f.scopeUnavailable(a) && len(f.visibleEntries()) > 0 &&
+				strings.TrimSpace(f.input.Value()) == strings.TrimSpace(f.activeQuery) {
+				primary = barButton{label: "打开选中", hint: "Enter", action: "enter", primary: true}
 			}
+			buttons := []barButton{primary}
+			if f.hasFolded() {
+				buttons = append(buttons, barButton{label: "展开/收起", hint: "x", action: "x"})
+			}
+			buttons = append(buttons,
+				barButton{label: exactLabel, hint: "Ctrl+E", action: "ctrl+e"},
+				barButton{label: "来源范围", hint: "Ctrl+F", action: "ctrl+f"},
+			)
 			if len(f.resultRows()) > 0 {
 				buttons = append(buttons, barButton{label: "到结果", hint: "Tab", action: "tab"})
 			}
@@ -1938,6 +2164,10 @@ func (f *findModel) viewResults(a *App, width, bodyHeight int) []string {
 		if len(f.groups) > 0 {
 			buttons = append(buttons, barButton{label: "来源状态", hint: "v", action: "v"})
 		}
+		if _, _, failed, stopped := f.sourceStats(); failed+stopped > 0 {
+			buttons = append(buttons, barButton{label: "重试失败", hint: "t", action: "t"})
+		}
+		buttons = append(buttons, barButton{label: "复制地址", hint: "y", action: "y"})
 		if f.running {
 			buttons = append(buttons, barButton{label: "停止搜索", hint: "Esc", action: "esc"})
 		}
@@ -2085,7 +2315,7 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 		} else if draft.Selected[chapter.Index] {
 			check = "[x]"
 		}
-		row := fmt.Sprintf("%s %4d  %s", check, i+1, chapter.Title)
+		row := fmt.Sprintf("%s%s %4d  %s", rowPrefix(i == draft.Cursor), check, i+1, chapter.Title)
 		if chapter.IsVIP {
 			row += "  [VIP]"
 		}
@@ -2130,6 +2360,7 @@ func (f *findModel) viewBook(a *App, width, bodyHeight int) []string {
 		barButton{label: "清空", hint: "n", action: "n"},
 		barButton{label: "区间", hint: "r", action: "r"},
 		barButton{label: "跳转", hint: "g", action: "g"},
+		barButton{label: "复制", hint: "y", action: "y"},
 		barButton{label: "刷新目录", hint: "Ctrl+R", action: "ctrl+r"},
 		barButton{label: "返回", hint: "Esc", action: "esc"},
 	)
@@ -2149,8 +2380,8 @@ func (f *findModel) hints(a *App) (string, string) {
 		if draft.Err != "" && !draft.Loaded {
 			return "Ctrl+R 重试   Esc 返回搜索结果   2 下载   ? 帮助", "Ctrl+R 重试   Esc 返回   ? 帮助"
 		}
-		full := "Space 勾选   a 全选   n 清空   r 区间   g 跳转   Enter 下载选项   Ctrl+R 刷新"
-		short := "Enter 下载选项   r 区间"
+		full := "Space 勾选   a 全选   n 清空   r 区间   g 跳转   Enter 下载选项   Ctrl+R 刷新   y 复制地址"
+		short := "Enter 下载选项   r 区间   y 复制"
 		if entry, ok := f.entryByKey(f.currentBookKey); ok && len(entry.Matches) > 1 {
 			full += "   s 换源"
 			short += "   s 换源"
@@ -2162,14 +2393,14 @@ func (f *findModel) hints(a *App) (string, string) {
 	}
 	if f.focus == findFocusInput {
 		if f.running {
-			return "Enter 重新搜索   Tab 到结果   Ctrl+E 精准匹配   Ctrl+F 来源范围   Esc 停止搜索",
-				"Enter 搜索   Tab 结果   Ctrl+E 精准   Esc 停止"
+			return "Enter 重新搜索   Tab 到结果   Ctrl+E 精准匹配   Ctrl+F 来源范围   Esc 停止搜索   ? 帮助",
+				"Enter 搜索   Tab 结果   Ctrl+E 精准   Esc 停止   ? 帮助"
 		}
-		return "Enter 搜索   Tab 到结果   Ctrl+E 精准匹配   Ctrl+F 来源范围   Esc 离开输入框",
-			"Enter 搜索   Tab 结果   Ctrl+E 精准   Esc 离开输入"
+		return "Enter 搜索/打开   ↑ 历史   Tab 到结果   Ctrl+E 精准匹配   Ctrl+F 来源范围   Esc 离开输入框   ? 帮助",
+			"Enter 搜索   ↑ 历史   Tab 结果   Ctrl+E 精准   Esc 离开   ? 帮助"
 	}
-	full := "↑↓ 选择结果   Enter 查看目录   / 修改关键词   Ctrl+E 精准匹配   Ctrl+F 来源范围"
-	short := "Enter 看目录   / 搜索   Ctrl+E 精准   Ctrl+F 范围"
+	full := "↑↓ 选择结果   Enter 查看目录   / 修改关键词   y 复制地址   Ctrl+E 精准匹配   Ctrl+F 来源范围"
+	short := "Enter 看目录   / 搜索   y 复制   Ctrl+E 精准"
 	if f.hasFolded() {
 		full += "   x 展开/收起"
 		short += "   x 展开"
