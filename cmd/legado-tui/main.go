@@ -16,7 +16,8 @@ import (
 	"legado-tui/internal/tui"
 )
 
-const version = "0.1.0"
+// version is stamped at build time with -ldflags "-X main.version=...".
+var version = "dev"
 
 func main() {
 	sourceOverride := flag.String("source-dir", "", "书源目录（默认是可执行文件旁的 source 目录）")

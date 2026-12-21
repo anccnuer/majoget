@@ -19,6 +19,9 @@ import (
 	"legado-tui/internal/store"
 )
 
+// version is stamped at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -31,6 +34,7 @@ func usage() {
   legado-cli search   --key 关键词 [--source 名称或URL] [--source-dir DIR]
   legado-cli download --source 名称或URL --book 详情页URL [--out 目录] [--format txt,epub]
                       [--chapters all|1-5,8] [--bom] [--no-images] [--no-cover] [--source-dir DIR]
+  legado-cli version
 
 不传 --source-dir 时读取可执行文件旁的 source 目录（与 TUI 一致）。`)
 }
@@ -49,6 +53,9 @@ func run(args []string) int {
 		return runDownload(args[1:])
 	case "help", "-h", "--help":
 		usage()
+		return 0
+	case "version", "-version", "--version":
+		fmt.Println("legado-cli", version)
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n", args[0])
