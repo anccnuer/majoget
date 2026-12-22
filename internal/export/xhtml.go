@@ -41,6 +41,7 @@ func renderPageBody(ctx context.Context, content, baseURL string, builder *epubB
 	if body == nil {
 		return "", nil
 	}
+	normalizeParagraphs(body)
 	var b strings.Builder
 	if err := renderXHTMLChildren(ctx, body, baseURL, builder, &b); err != nil {
 		return "", err
