@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"legado-tui/internal/jsenv"
+	"legado-tui/internal/retrypolicy"
 )
 
 // UnsupportedError marks a rule feature that this client deliberately does
@@ -15,6 +16,10 @@ type UnsupportedError struct {
 
 func (e *UnsupportedError) Error() string {
 	return "不支持的书源能力: " + e.Feature
+}
+
+func (e *UnsupportedError) FailureKind() retrypolicy.Kind {
+	return retrypolicy.KindPermanent
 }
 
 // Context carries per-operation values available to rules and scripts.

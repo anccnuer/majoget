@@ -59,9 +59,9 @@ func newHarness(t *testing.T, files []sourceFile, tweak func(*config.Settings)) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager := jobs.NewManager(st, paths.CacheDir, settings)
+	manager := jobs.NewManager(st, paths.CacheDir, sourceDir, settings, nil)
 	h := &harness{t: t, st: st, manager: manager, paths: paths, sourceDir: sourceDir}
-	app, err := New(st, manager, paths, settings, sourceDir, func(path string) error {
+	app, err := New(st, manager, paths, settings, sourceDir, nil, func(path string) error {
 		h.opened = append(h.opened, path)
 		return h.openErr
 	})

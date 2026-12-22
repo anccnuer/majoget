@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"legado-tui/internal/catalog"
 	"legado-tui/internal/config"
 	"legado-tui/internal/jobs"
+	"legado-tui/internal/netx"
+	"legado-tui/internal/source"
 	"legado-tui/internal/store"
 )
 
@@ -54,6 +57,7 @@ type tickMsg time.Time
 type App struct {
 	st            *store.Store
 	manager       *jobs.Manager
+	limiter       *netx.Limiter
 	paths         config.Paths
 	sourceDir     string
 	openPath      func(string) error
@@ -86,12 +90,12 @@ type App struct {
 	settings  settingsModel
 }
 
-func New(st *store.Store, manager *jobs.Manager, paths config.Paths, settings config.Settings, sourceDir string, opener func(string) error) (*App, error) {
+func New(st *store.Store, manager *jobs.Manager, paths config.Paths, settings config.Settings, sourceDir string, limiter *netx.Limiter, opener func(string) error) (*App, error) {
 	if opener == nil {
 		opener = func(string) error { return fmt.Errorf("当前环境不支持打开文件夹") }
 	}
 	a := &App{
-		st: st, manager: manager, paths: paths, sourceDir: sourceDir, openPath: opener,
+		st: st, manager: manager, limiter: limiter, paths: paths, sourceDir: sourceDir, openPath: opener,
 		savedSettings: settings, section: secFind, prevSection: secFind,
 		width: 100, height: 30,
 	}
@@ -99,7 +103,9 @@ func New(st *store.Store, manager *jobs.Manager, paths config.Paths, settings co
 	a.downloads.init()
 	a.sources.init()
 	a.settings.init(settings)
-	a.checkSource = defaultSourceCheck
+	a.checkSource = func(ctx context.Context, src *source.BookSource, st *store.Store, settings config.Settings) sourceCheckResult {
+		return defaultSourceCheckWithLimiter(ctx, src, st, settings, a.limiter)
+	}
 	a.copyText = copyToClipboard
 	if err := a.reloadCatalog(); err != nil {
 		return nil, err

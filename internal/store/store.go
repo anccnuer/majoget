@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	output_epub TEXT NOT NULL DEFAULT '',
 	warnings_json TEXT NOT NULL DEFAULT '[]',
 	export_options_json TEXT NOT NULL DEFAULT '',
+	attempted_sources_json TEXT NOT NULL DEFAULT '[]',
+	activity_json TEXT NOT NULL DEFAULT '{}',
 	chapter_count INTEGER NOT NULL DEFAULT 0,
 	done_count INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
@@ -85,6 +87,14 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("初始化数据表失败: %w", err)
 	}
 	if err := ensureColumn(db, "tasks", "export_options_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "tasks", "attempted_sources_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "tasks", "activity_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		db.Close()
 		return nil, err
 	}

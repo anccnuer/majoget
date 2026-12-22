@@ -28,6 +28,13 @@ type Settings struct {
 	ImageMaxMiB       int    `json:"imageMaxMiB"`
 	DefaultTXT        bool   `json:"defaultTxt"`
 	DefaultEPUB       bool   `json:"defaultEpub"`
+
+	ChapterRetries    int  `json:"chapterRetries"`
+	RequestIntervalMs int  `json:"requestIntervalMs"`
+	MaxBackoffSec     int  `json:"maxBackoffSec"`
+	RotateUA          bool `json:"rotateUA"`
+	AutoSwitchSource  bool `json:"autoSwitchSource"`
+	MaxSourceSwitches int  `json:"maxSourceSwitches"`
 }
 
 // DefaultOutputDir is the export directory used when the user has not chosen
@@ -133,6 +140,12 @@ func Defaults(paths Paths) Settings {
 		ImageMaxMiB:       8,
 		DefaultTXT:        true,
 		DefaultEPUB:       true,
+		ChapterRetries:    2,
+		RequestIntervalMs: 200,
+		MaxBackoffSec:     30,
+		RotateUA:          true,
+		AutoSwitchSource:  true,
+		MaxSourceSwitches: 3,
 	}
 }
 
@@ -176,6 +189,30 @@ func normalize(settings Settings, paths Paths) Settings {
 	}
 	if !settings.DefaultTXT && !settings.DefaultEPUB {
 		settings.DefaultTXT = true
+	}
+	if settings.ChapterRetries < 0 {
+		settings.ChapterRetries = 0
+	}
+	if settings.ChapterRetries > 10 {
+		settings.ChapterRetries = 10
+	}
+	if settings.RequestIntervalMs < 0 {
+		settings.RequestIntervalMs = 0
+	}
+	if settings.RequestIntervalMs > 5000 {
+		settings.RequestIntervalMs = 5000
+	}
+	if settings.MaxBackoffSec < 5 {
+		settings.MaxBackoffSec = 5
+	}
+	if settings.MaxBackoffSec > 120 {
+		settings.MaxBackoffSec = 120
+	}
+	if settings.MaxSourceSwitches < 0 {
+		settings.MaxSourceSwitches = 0
+	}
+	if settings.MaxSourceSwitches > 5 {
+		settings.MaxSourceSwitches = 5
 	}
 	return settings
 }

@@ -15,6 +15,7 @@ import (
 	"legado-tui/internal/config"
 	"legado-tui/internal/jobs"
 	"legado-tui/internal/source"
+	"legado-tui/internal/sourceclient"
 	"legado-tui/internal/store"
 	"legado-tui/internal/tui"
 )
@@ -75,11 +76,12 @@ func run(sourceOverride string) error {
 		fmt.Fprintf(os.Stderr, "已将 %d 个上次中断的任务标记为暂停，可在“下载”页继续。\n", recovered)
 	}
 
-	manager := jobs.NewManager(st, paths.CacheDir, settings)
+	limiter := sourceclient.NewLimiter(settings)
+	manager := jobs.NewManager(st, paths.CacheDir, sourceDir, settings, limiter)
 	manager.Start()
 	defer manager.Close()
 
-	model, err := tui.New(st, manager, paths, settings, sourceDir, openPath)
+	model, err := tui.New(st, manager, paths, settings, sourceDir, limiter, openPath)
 	if err != nil {
 		return err
 	}

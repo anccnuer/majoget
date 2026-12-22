@@ -97,7 +97,7 @@ func (e bookEntry) matchFor(sourceURL string) (bookMatch, bool) {
 // Case and surrounding spaces are ignored so that sources that decorate the
 // author differently still merge.
 func bookIdentity(name, author string) string {
-	return strings.ToLower(strings.TrimSpace(name)) + "\x00" + strings.ToLower(strings.TrimSpace(author))
+	return engine.BookKey(name, author)
 }
 
 type searchDoneMsg struct {
@@ -926,13 +926,14 @@ func (a *App) rememberQuery(query string) {
 func (a *App) launchSearchRequests(ctx context.Context, entries []catalog.Entry, key string, gen int, ch chan<- searchDoneMsg) {
 	settings := a.savedSettings
 	st := a.st
+	limiter := a.limiter
 	for _, entry := range entries {
 		src := entry.Source
 		url := src.BookSourceURL
 		go func() {
 			start := time.Now()
 			var books []engine.Book
-			bundle, err := sourceclient.Open(src, st, settings)
+			bundle, err := sourceclient.Open(src, st, settings, limiter)
 			if err == nil {
 				books, err = bundle.Session.Search(ctx, key)
 				bundle.Persist()
@@ -1202,13 +1203,14 @@ func (a *App) loadBookDraft(draft *bookDraft, refresh bool) tea.Cmd {
 	f.tocCancel = cancel
 	settings := a.savedSettings
 	st := a.st
+	limiter := a.limiter
 	src := entry.Source
 	key := draft.Key
 	seed := draft.Book
 	a.setNotice("", "正在加载《"+valueOr(seed.Name, "未命名")+"》的目录…")
 	return func() tea.Msg {
 		defer cancel()
-		bundle, err := sourceclient.Open(src, st, settings)
+		bundle, err := sourceclient.Open(src, st, settings, limiter)
 		if err != nil {
 			return tocLoadedMsg{gen: gen, key: key, refresh: refresh, err: err}
 		}

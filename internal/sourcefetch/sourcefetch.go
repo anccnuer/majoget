@@ -170,7 +170,7 @@ func loadHTTP(ctx context.Context, target string, opts Options) (*Result, error)
 	defer client.Close()
 
 	response, err := client.Fetch(ctx, netx.Request{
-		URL: target, Method: http.MethodGet, Retry: 1, MaxBytes: limit,
+		URL: target, Method: http.MethodGet, Retry: 1, RetryExplicit: true, MaxBytes: limit,
 	})
 	if err != nil {
 		return nil, describeHTTPError(err, timeout)

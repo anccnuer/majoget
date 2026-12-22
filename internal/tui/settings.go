@@ -34,6 +34,12 @@ var settingFields = []settingField{
 	{"proxy", "代理", settingText, "http/https/socks5/socks5h 代理；留空则跟随系统环境变量。"},
 	{"sourceConcurrency", "每源并发数", settingNumber, "单个书源同时发出的请求数（1-8）；越大越快，也更容易被站点限流。"},
 	{"httpTimeoutSec", "HTTP 超时（秒）", settingNumber, "单次网络请求的超时时间（5-180 秒）。"},
+	{"chapterRetries", "章节重试次数", settingNumber, "单章遇到超时、限流、反爬或空正文时自动重试的次数（0-10）；永久错误不重试。"},
+	{"requestIntervalMs", "请求间隔（毫秒）", settingNumber, "同一域名两次请求之间的基础间隔（0-5000 毫秒）；遇限流会自动放慢并在成功后恢复。"},
+	{"maxBackoffSec", "最大退避（秒）", settingNumber, "单次重试/冷却等待的上限（5-120 秒）；服务端 Retry-After 也会受此限制。"},
+	{"rotateUA", "轮换 User-Agent", settingToggle, "未显式设置 UA 的书源随机选择 UA，遇到反爬验证时切换；书源自定义 UA 不受影响。"},
+	{"autoSwitchSource", "失败自动换源", settingToggle, "任务有失败章节时自动搜索其他启用书源，按章节标题匹配后继续下载并复用已完成缓存。"},
+	{"maxSourceSwitches", "最多换源次数", settingNumber, "单个任务最多自动尝试的替代书源数量（0-5）；0 等同于关闭自动换源。"},
 	{"embedImages", "嵌入正文图片", settingToggle, "EPUB 导出时把正文插图打包进去；TXT 不包含图片。"},
 	{"embedCover", "嵌入封面", settingToggle, "EPUB 导出时抓取并嵌入封面图。"},
 	{"txtBOM", "TXT 写入 BOM", settingToggle, "给 TXT 文件加 UTF-8 BOM，兼容一些老阅读软件。"},
@@ -120,6 +126,10 @@ func (s *settingsModel) toggle() {
 		s.draft.EmbedCover = !s.draft.EmbedCover
 	case "txtBOM":
 		s.draft.TXTBOM = !s.draft.TXTBOM
+	case "rotateUA":
+		s.draft.RotateUA = !s.draft.RotateUA
+	case "autoSwitchSource":
+		s.draft.AutoSwitchSource = !s.draft.AutoSwitchSource
 	}
 	s.clearFieldError(key)
 	s.markDirty()
@@ -158,6 +168,42 @@ func (s *settingsModel) adjustNumber(delta int) {
 			next = 64
 		}
 		s.draft.ImageMaxMiB = next
+	case "chapterRetries":
+		next := s.draft.ChapterRetries + delta
+		if next < 0 {
+			next = 0
+		}
+		if next > 10 {
+			next = 10
+		}
+		s.draft.ChapterRetries = next
+	case "requestIntervalMs":
+		next := s.draft.RequestIntervalMs + delta*50
+		if next < 0 {
+			next = 0
+		}
+		if next > 5000 {
+			next = 5000
+		}
+		s.draft.RequestIntervalMs = next
+	case "maxBackoffSec":
+		next := s.draft.MaxBackoffSec + delta*5
+		if next < 5 {
+			next = 5
+		}
+		if next > 120 {
+			next = 120
+		}
+		s.draft.MaxBackoffSec = next
+	case "maxSourceSwitches":
+		next := s.draft.MaxSourceSwitches + delta
+		if next < 0 {
+			next = 0
+		}
+		if next > 5 {
+			next = 5
+		}
+		s.draft.MaxSourceSwitches = next
 	}
 	s.clearFieldError(field.key)
 	s.markDirty()
@@ -186,6 +232,26 @@ func (s *settingsModel) applyNumberText(key, value string) error {
 			return fmt.Errorf("单图上限必须在 1 到 64 MiB 之间")
 		}
 		s.draft.ImageMaxMiB = n
+	case "chapterRetries":
+		if n < 0 || n > 10 {
+			return fmt.Errorf("章节重试次数必须在 0 到 10 之间")
+		}
+		s.draft.ChapterRetries = n
+	case "requestIntervalMs":
+		if n < 0 || n > 5000 {
+			return fmt.Errorf("请求间隔必须在 0 到 5000 毫秒之间")
+		}
+		s.draft.RequestIntervalMs = n
+	case "maxBackoffSec":
+		if n < 5 || n > 120 {
+			return fmt.Errorf("最大退避必须在 5 到 120 秒之间")
+		}
+		s.draft.MaxBackoffSec = n
+	case "maxSourceSwitches":
+		if n < 0 || n > 5 {
+			return fmt.Errorf("最多换源次数必须在 0 到 5 之间")
+		}
+		s.draft.MaxSourceSwitches = n
 	default:
 		return fmt.Errorf("未知数值字段")
 	}
@@ -251,6 +317,18 @@ func validateSettings(draft config.Settings) (string, error) {
 	}
 	if draft.ImageMaxMiB < 1 || draft.ImageMaxMiB > 64 {
 		return "imageMaxMiB", fmt.Errorf("单图上限必须在 1 到 64 MiB 之间")
+	}
+	if draft.ChapterRetries < 0 || draft.ChapterRetries > 10 {
+		return "chapterRetries", fmt.Errorf("章节重试次数必须在 0 到 10 之间")
+	}
+	if draft.RequestIntervalMs < 0 || draft.RequestIntervalMs > 5000 {
+		return "requestIntervalMs", fmt.Errorf("请求间隔必须在 0 到 5000 毫秒之间")
+	}
+	if draft.MaxBackoffSec < 5 || draft.MaxBackoffSec > 120 {
+		return "maxBackoffSec", fmt.Errorf("最大退避必须在 5 到 120 秒之间")
+	}
+	if draft.MaxSourceSwitches < 0 || draft.MaxSourceSwitches > 5 {
+		return "maxSourceSwitches", fmt.Errorf("最多换源次数必须在 0 到 5 之间")
 	}
 	return "", nil
 }
@@ -344,6 +422,14 @@ func (a *App) updateSettings(msg tea.KeyMsg) tea.Cmd {
 				label = "HTTP 超时秒数（5-180）:"
 			case "imageMaxMiB":
 				label = "单图上限 MiB（1-64）:"
+			case "chapterRetries":
+				label = "章节重试次数（0-10）:"
+			case "requestIntervalMs":
+				label = "请求间隔毫秒（0-5000）:"
+			case "maxBackoffSec":
+				label = "最大退避秒数（5-120）:"
+			case "maxSourceSwitches":
+				label = "最多换源次数（0-5）:"
 			}
 			a.openInputOverlay("setting:number:"+field.key, "编辑"+field.label, label, s.fieldValue(field.key), false)
 		}
@@ -408,7 +494,15 @@ func settingValueText(settings config.Settings, key string) string {
 		return fmt.Sprintf("%d", settings.HTTPTimeoutSec)
 	case "imageMaxMiB":
 		return fmt.Sprintf("%d", settings.ImageMaxMiB)
-	case "defaultTXT", "defaultEPUB", "embedImages", "embedCover", "txtBOM":
+	case "chapterRetries":
+		return fmt.Sprintf("%d", settings.ChapterRetries)
+	case "requestIntervalMs":
+		return fmt.Sprintf("%d", settings.RequestIntervalMs)
+	case "maxBackoffSec":
+		return fmt.Sprintf("%d", settings.MaxBackoffSec)
+	case "maxSourceSwitches":
+		return fmt.Sprintf("%d", settings.MaxSourceSwitches)
+	case "defaultTXT", "defaultEPUB", "embedImages", "embedCover", "txtBOM", "rotateUA", "autoSwitchSource":
 		value := false
 		switch key {
 		case "defaultTXT":
@@ -421,6 +515,10 @@ func settingValueText(settings config.Settings, key string) string {
 			value = settings.EmbedCover
 		case "txtBOM":
 			value = settings.TXTBOM
+		case "rotateUA":
+			value = settings.RotateUA
+		case "autoSwitchSource":
+			value = settings.AutoSwitchSource
 		}
 		if value {
 			return "[开]"

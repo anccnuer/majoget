@@ -11,6 +11,7 @@ import (
 
 	"legado-tui/internal/catalog"
 	"legado-tui/internal/config"
+	"legado-tui/internal/netx"
 	"legado-tui/internal/source"
 	"legado-tui/internal/sourceclient"
 	"legado-tui/internal/store"
@@ -76,7 +77,11 @@ type sourceTestFinishedMsg struct {
 }
 
 func defaultSourceCheck(ctx context.Context, src *source.BookSource, st *store.Store, settings config.Settings) sourceCheckResult {
-	bundle, err := sourceclient.Open(src, st, settings)
+	return defaultSourceCheckWithLimiter(ctx, src, st, settings, nil)
+}
+
+func defaultSourceCheckWithLimiter(ctx context.Context, src *source.BookSource, st *store.Store, settings config.Settings, limiter *netx.Limiter) sourceCheckResult {
+	bundle, err := sourceclient.Open(src, st, settings, limiter)
 	if err != nil {
 		return sourceCheckResult{Err: err}
 	}

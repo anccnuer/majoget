@@ -13,12 +13,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/proxy"
 	"golang.org/x/text/encoding/unicode"
 
 	"golang.org/x/net/html/charset"
+
+	"legado-tui/internal/retrypolicy"
 )
 
 type Config struct {
@@ -28,6 +31,11 @@ type Config struct {
 	SourceConcurrency int
 	UserAgent         string
 	RetryBaseDelay    time.Duration
+	RetryMaxDelay     time.Duration
+	RetryJitter       float64
+	DefaultRetries    int
+	RotateUA          bool
+	Limiter           *Limiter
 }
 
 type Request struct {
@@ -37,6 +45,7 @@ type Request struct {
 	Headers         map[string]string
 	Charset         string
 	Retry           int
+	RetryExplicit   bool
 	MaxBytes        int64
 	Timeout         time.Duration
 	FollowRedirects *bool
@@ -50,43 +59,24 @@ type Response struct {
 	Bytes  []byte
 }
 
-type HTTPError struct {
-	Status int
-	URL    string
-	Body   string
-}
-
-func (e *HTTPError) Error() string {
-	body := strings.TrimSpace(e.Body)
-	if len(body) > 160 {
-		body = body[:160] + "..."
-	}
-	if body == "" {
-		return fmt.Sprintf("HTTP %d: %s", e.Status, e.URL)
-	}
-	return fmt.Sprintf("HTTP %d: %s: %s", e.Status, e.URL, body)
-}
-
-func IsRetryableStatus(status int) bool {
-	switch status {
-	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests,
-		http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	}
-	return false
-}
-
 type Client struct {
-	sourceURL     string
-	sourceHeaders http.Header
-	jar           *Jar
-	httpClient    *http.Client
-	transport     *http.Transport
-	sem           chan struct{}
-	maxBytes      int64
-	userAgent     string
-	retryBase     time.Duration
-	timeout       time.Duration
+	sourceURL      string
+	sourceHeaders  http.Header
+	jar            *Jar
+	httpClient     *http.Client
+	transport      *http.Transport
+	sem            chan struct{}
+	maxBytes       int64
+	uaMu           sync.Mutex
+	userAgent      string
+	uaIndex        int
+	rotateUA       bool
+	retryBase      time.Duration
+	retryMax       time.Duration
+	retryJitter    float64
+	defaultRetries int
+	timeout        time.Duration
+	limiter        *Limiter
 }
 
 func NewClient(sourceURL string, headers map[string]string, jar *Jar, cfg Config) (*Client, error) {
@@ -99,11 +89,25 @@ func NewClient(sourceURL string, headers map[string]string, jar *Jar, cfg Config
 	if cfg.SourceConcurrency <= 0 {
 		cfg.SourceConcurrency = 2
 	}
-	if cfg.UserAgent == "" {
-		cfg.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+	if cfg.DefaultRetries < 0 {
+		cfg.DefaultRetries = 0
+	} else if cfg.DefaultRetries == 0 {
+		cfg.DefaultRetries = 2
 	}
 	if cfg.RetryBaseDelay <= 0 {
-		cfg.RetryBaseDelay = 300 * time.Millisecond
+		cfg.RetryBaseDelay = 400 * time.Millisecond
+	}
+	if cfg.RetryMaxDelay <= 0 {
+		cfg.RetryMaxDelay = 30 * time.Second
+	}
+	if cfg.RetryJitter == 0 {
+		cfg.RetryJitter = 0.25
+	}
+	if cfg.RetryJitter < 0 {
+		cfg.RetryJitter = 0
+	}
+	if cfg.RetryJitter > 1 {
+		cfg.RetryJitter = 1
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
@@ -139,8 +143,11 @@ func NewClient(sourceURL string, headers map[string]string, jar *Jar, cfg Config
 		sourceURL: sourceURL, sourceHeaders: toHeader(headers), jar: jar,
 		httpClient: &http.Client{Transport: transport, Jar: jar, Timeout: cfg.Timeout},
 		transport:  transport, sem: make(chan struct{}, cfg.SourceConcurrency),
-		maxBytes: cfg.MaxBytes, userAgent: cfg.UserAgent, retryBase: cfg.RetryBaseDelay, timeout: cfg.Timeout,
+		maxBytes: cfg.MaxBytes, retryBase: cfg.RetryBaseDelay, retryMax: cfg.RetryMaxDelay,
+		retryJitter: cfg.RetryJitter, defaultRetries: cfg.DefaultRetries, timeout: cfg.Timeout,
+		limiter: cfg.Limiter,
 	}
+	client.initUserAgent(cfg)
 	return client, nil
 }
 
@@ -171,72 +178,100 @@ func (c *Client) FetchBinary(ctx context.Context, req Request) (*Response, error
 	return c.fetch(ctx, req, false)
 }
 
+func (c *Client) backoff() retrypolicy.Backoff {
+	return retrypolicy.Backoff{Base: c.retryBase, Max: c.retryMax, Jitter: c.retryJitter}
+}
+
 func (c *Client) fetch(ctx context.Context, req Request, decode bool) (*Response, error) {
 	if req.Method == "" {
 		req.Method = http.MethodGet
 	}
 	req.Method = strings.ToUpper(req.Method)
-	if err := c.acquire(ctx); err != nil {
-		return nil, err
+	retries := req.Retry
+	if !req.RetryExplicit {
+		retries = c.defaultRetries
 	}
-	defer c.release()
-
-	attempts := req.Retry + 1
+	if retries < 0 {
+		retries = 0
+	}
+	attempts := retries + 1
 	if attempts < 1 {
 		attempts = 1
 	}
+	host := hostFromURL(req.URL)
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if c.limiter != nil && host != "" {
+			if err := c.limiter.Wait(ctx, host); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.acquire(ctx); err != nil {
+			return nil, err
+		}
 		response, retryAfter, err := c.doOnce(ctx, req, decode)
+		c.release()
 		if err == nil {
+			if c.limiter != nil && host != "" {
+				c.limiter.ObserveSuccess(host)
+			}
 			return response, nil
 		}
+		kind := retrypolicy.Classify(err)
+		if c.limiter != nil && host != "" {
+			c.limiter.ObserveFailure(host, kind, retryAfter)
+		}
+		if kind == retrypolicy.KindBlocked {
+			c.RotateUserAgent()
+		}
 		lastErr = err
-		if ctx.Err() != nil || attempt == attempts-1 || !c.shouldRetry(req.Method, err) {
+		if ctx.Err() != nil || attempt == attempts-1 || !c.shouldRetry(ctx, req.Method, err) {
 			break
 		}
-		delay := c.retryBase << attempt
-		if delay > 3*time.Second {
-			delay = 3 * time.Second
-		}
-		if retryAfter > delay {
-			delay = retryAfter
-		}
-		if delay > 5*time.Second {
-			delay = 5 * time.Second
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+		delay := c.backoff().Delay(attempt, retryAfter)
+		if err := retrypolicy.Sleep(ctx, delay); err != nil {
+			return nil, err
 		}
 	}
 	return nil, lastErr
 }
 
-func (c *Client) shouldRetry(method string, err error) bool {
-	var httpErr *HTTPError
-	if errors.As(err, &httpErr) {
-		if !IsRetryableStatus(httpErr.Status) {
-			return false
-		}
-		if method == http.MethodGet || method == http.MethodHead {
-			return true
-		}
-		return httpErr.Status == http.StatusTooManyRequests || httpErr.Status == http.StatusServiceUnavailable
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+func (c *Client) shouldRetry(ctx context.Context, method string, err error) bool {
+	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	return method == http.MethodGet || method == http.MethodHead
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	kind := retrypolicy.Classify(err)
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		if method != http.MethodGet && method != http.MethodHead {
+			return httpErr.Status == http.StatusTooManyRequests || httpErr.Status == http.StatusServiceUnavailable
+		}
+		switch kind {
+		case retrypolicy.KindRateLimited, retrypolicy.KindServer:
+			return true
+		}
+		return false
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	switch kind {
+	case retrypolicy.KindTimeout, retrypolicy.KindNetwork:
+		return true
+	}
+	return false
 }
 
 func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Response, time.Duration, error) {
 	request, err := http.NewRequestWithContext(ctx, req.Method, req.URL, strings.NewReader(req.Body))
 	if err != nil {
-		return nil, 0, fmt.Errorf("构造请求失败: %w", err)
+		return nil, 0, retrypolicy.WithKind(retrypolicy.KindPermanent, fmt.Errorf("构造请求失败: %w", err))
 	}
 	headers := make(http.Header)
 	for key, value := range c.sourceHeaders {
@@ -246,7 +281,7 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 		headers.Set(key, value)
 	}
 	if headers.Get("User-Agent") == "" {
-		headers.Set("User-Agent", c.userAgent)
+		headers.Set("User-Agent", c.UserAgent())
 	}
 	if req.Body != "" && headers.Get("Content-Type") == "" {
 		trimmed := strings.TrimSpace(req.Body)
@@ -286,7 +321,7 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 		return nil, 0, fmt.Errorf("读取响应失败: %w", readErr)
 	}
 	if int64(len(raw)) > limit {
-		return nil, 0, fmt.Errorf("响应超过 %d MiB 限制: %s", limit>>20, req.URL)
+		return nil, 0, retrypolicy.WithKind(retrypolicy.KindLocal, fmt.Errorf("响应超过 %d MiB 限制: %s", limit>>20, req.URL))
 	}
 
 	finalURL := req.URL
@@ -301,7 +336,7 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 		if len(body) > 4096 {
 			body = body[:4096]
 		}
-		return nil, retryAfter, &HTTPError{Status: httpResponse.StatusCode, URL: finalURL, Body: body}
+		return nil, retryAfter, &HTTPError{Status: httpResponse.StatusCode, URL: finalURL, Body: body, RetryAfter: retryAfter}
 	}
 	response := &Response{
 		URL: finalURL, Status: httpResponse.StatusCode, Header: httpResponse.Header.Clone(), Bytes: raw,
@@ -309,7 +344,7 @@ func (c *Client) doOnce(ctx context.Context, req Request, decode bool) (*Respons
 	if decode {
 		text, err := decodeText(raw, httpResponse.Header.Get("Content-Type"), req.Charset)
 		if err != nil {
-			return nil, 0, fmt.Errorf("响应解码失败: %w", err)
+			return nil, 0, retrypolicy.WithKind(retrypolicy.KindLocal, fmt.Errorf("响应解码失败: %w", err))
 		}
 		response.Body = text
 	} else {

@@ -28,6 +28,7 @@ type URLSpec struct {
 	Headers         map[string]string
 	Charset         string
 	Retry           int
+	RetryExplicit   bool
 	Timeout         time.Duration
 	FollowRedirects *bool
 	Type            string
@@ -94,6 +95,7 @@ func (e *Engine) BuildURL(raw string, ctx *Context) (URLSpec, error) {
 					retry = 10
 				}
 				spec.Retry = retry
+				spec.RetryExplicit = true
 			}
 		}
 		if value, ok := optionValue(options, "timeout"); ok {

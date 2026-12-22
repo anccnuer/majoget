@@ -44,15 +44,15 @@ func settingsCursorTo(h *harness, key string) {
 
 func TestSettingsFormValidationDiscardResetAndSave(t *testing.T) {
 	h := newHarness(t, []sourceFile{{"nav.json", minimalSourceJSON("https://nav.test", "导航源")}}, nil)
-	h.resize(80, 24)
+	h.resize(80, 32)
 	h.press("esc") // leave the find input so digits act as navigation
 	h.press("4")
 	if h.app.section != secSettings {
 		t.Fatalf("section = %v, want settings", h.app.section)
 	}
 	plain := h.plainView()
-	assertViewFits(t, h.view(), 80, 24)
-	for _, want := range []string{"设置", "已保存", "输出目录", "默认格式 TXT", "默认格式 EPUB", "代理", "每源并发数", "HTTP 超时", "嵌入正文图片", "嵌入封面", "TXT 写入 BOM", "单图上限", "书源目录:", "配置文件:", "数据文件:", "缓存目录:", "s 保存", "? 帮助"} {
+	assertViewFits(t, h.view(), 80, 32)
+	for _, want := range []string{"设置", "已保存", "输出目录", "默认格式 TXT", "默认格式 EPUB", "代理", "每源并发数", "HTTP 超时", "章节重试次数", "请求间隔", "最大退避", "轮换 User-Agent", "失败自动换源", "最多换源次数", "嵌入正文图片", "嵌入封面", "TXT 写入 BOM", "单图上限", "书源目录:", "配置文件:", "数据文件:", "缓存目录:", "s 保存", "? 帮助"} {
 		assertContains(t, plain, want)
 	}
 	full, _ := h.app.settings.hints(h.app)

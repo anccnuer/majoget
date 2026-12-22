@@ -111,7 +111,7 @@ func TestManagerPauseResumeAndExport(t *testing.T) {
 	}
 	defer st.Close()
 	outputDir := t.TempDir()
-	manager := NewManager(st, t.TempDir(), testSettings(outputDir, ""))
+	manager := NewManager(st, t.TempDir(), t.TempDir(), testSettings(outputDir, ""), nil)
 	manager.Start()
 	defer manager.Close()
 
@@ -194,7 +194,7 @@ func TestManagerRetriesFailedChapterAfterPartialFailure(t *testing.T) {
 	}
 	defer st.Close()
 	outputDir := t.TempDir()
-	manager := NewManager(st, t.TempDir(), testSettings(outputDir, ""))
+	manager := NewManager(st, t.TempDir(), t.TempDir(), testSettings(outputDir, ""), nil)
 	manager.Start()
 	defer manager.Close()
 	task := makeTask(t, server.URL, []store.TaskChapter{
@@ -246,7 +246,7 @@ func TestManagerClosePausesActiveTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	manager := NewManager(st, t.TempDir(), testSettings(t.TempDir(), ""))
+	manager := NewManager(st, t.TempDir(), t.TempDir(), testSettings(t.TempDir(), ""), nil)
 	manager.Start()
 	task := makeTask(t, server.URL, []store.TaskChapter{{Index: 0, Title: "一", URL: server.URL + "/c/1"}}, store.Formats{TXT: true})
 	if err := st.InsertTask(task); err != nil {
@@ -297,7 +297,7 @@ func TestFrozenExportOptionsAndDeleteTask(t *testing.T) {
 	settingsOut := filepath.Join(t.TempDir(), "from-settings")
 	frozenOut := filepath.Join(t.TempDir(), "frozen-output")
 	cacheRoot := t.TempDir()
-	manager := NewManager(st, cacheRoot, testSettings(settingsOut, ""))
+	manager := NewManager(st, cacheRoot, t.TempDir(), testSettings(settingsOut, ""), nil)
 	manager.Start()
 	defer manager.Close()
 

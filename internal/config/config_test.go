@@ -42,6 +42,47 @@ func TestDefaultsAndOlderConfigFormats(t *testing.T) {
 	}
 }
 
+func TestResilienceSettingsDefaultsClampAndRoundTrip(t *testing.T) {
+	paths := Paths{
+		ConfigFile:       filepath.Join(t.TempDir(), "config.json"),
+		DefaultOutputDir: filepath.Join(t.TempDir(), "out"),
+	}
+	defaults := Defaults(paths)
+	if defaults.ChapterRetries != 2 || defaults.RequestIntervalMs != 200 || defaults.MaxBackoffSec != 30 ||
+		!defaults.RotateUA || !defaults.AutoSwitchSource || defaults.MaxSourceSwitches != 3 {
+		t.Fatalf("resilience defaults = %+v", defaults)
+	}
+	// Old config without new fields keeps defaults.
+	legacy, _ := json.Marshal(map[string]any{"outputDir": paths.DefaultOutputDir})
+	if err := os.WriteFile(paths.ConfigFile, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ChapterRetries != 2 || loaded.RequestIntervalMs != 200 || !loaded.RotateUA || !loaded.AutoSwitchSource || loaded.MaxSourceSwitches != 3 {
+		t.Fatalf("legacy load lost resilience defaults: %+v", loaded)
+	}
+	loaded.ChapterRetries = -3
+	loaded.RequestIntervalMs = 99999
+	loaded.MaxBackoffSec = 1
+	loaded.MaxSourceSwitches = 99
+	loaded.RotateUA = false
+	loaded.AutoSwitchSource = false
+	if err := Save(paths, loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ChapterRetries != 0 || reloaded.RequestIntervalMs != 5000 || reloaded.MaxBackoffSec != 5 ||
+		reloaded.MaxSourceSwitches != 5 || reloaded.RotateUA || reloaded.AutoSwitchSource {
+		t.Fatalf("clamped settings = %+v", reloaded)
+	}
+}
+
 func TestDefaultOutputDirIsBesideExecutable(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {

@@ -22,6 +22,37 @@ const (
 	ChapterFailed  = "failed"
 )
 
+const (
+	ActivityDownloading = "downloading"
+	ActivityRetrying    = "retrying"
+	ActivityFallback    = "fallback"
+	ActivityExporting   = "exporting"
+)
+
+// TaskActivity is the explicit current activity of a running task. It is
+// persisted in the same task row as the chapter states so the UI can show the
+// current chapter/retry/source-fallback phase without guessing from timestamps.
+type TaskActivity struct {
+	Kind         string `json:"kind,omitempty"`
+	ChapterIndex int    `json:"chapterIndex,omitempty"`
+	ChapterTitle string `json:"chapterTitle,omitempty"`
+	Text         string `json:"text,omitempty"`
+}
+
+func (a TaskActivity) Active() bool {
+	return a.Kind != "" || a.ChapterTitle != "" || a.Text != ""
+}
+
+// TaskProgress is a live count snapshot derived from the chapter list.
+type TaskProgress struct {
+	Total     int
+	Done      int
+	Failed    int
+	Pending   int
+	Running   int
+	Processed int
+}
+
 type Formats struct {
 	TXT  bool `json:"txt"`
 	EPUB bool `json:"epub"`
@@ -47,6 +78,8 @@ type TaskChapter struct {
 	Status    string `json:"status"`
 	Error     string `json:"error,omitempty"`
 	CacheFile string `json:"cacheFile,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
+	ErrorKind string `json:"errorKind,omitempty"`
 }
 
 type Task struct {
@@ -59,15 +92,19 @@ type Task struct {
 	// ExportOptions is nil for tasks created before frozen options existed;
 	// the worker falls back to current settings for those rows.
 	ExportOptions *ExportOptions
-	Status        string
-	Error         string
-	OutputTXT     string
-	OutputEPUB    string
-	Warnings      []string
-	ChapterCount  int
-	DoneCount     int
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	// AttemptedSources records the original source and alternative sources
+	// tried by automatic source fallback so it never retries the same source.
+	AttemptedSources []string
+	Activity         TaskActivity
+	Status           string
+	Error            string
+	OutputTXT        string
+	OutputEPUB       string
+	Warnings         []string
+	ChapterCount     int
+	DoneCount        int
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 func (t *Task) RefreshCounts() {
@@ -110,4 +147,25 @@ func (t *Task) PendingChapters() int {
 		}
 	}
 	return count
+}
+
+// Progress counts chapter states directly from the chapter list. Processed is
+// done + failed so the UI progress bar advances when a chapter finishes even
+// if it failed, matching the worker moving on to the next chapter.
+func (t *Task) Progress() TaskProgress {
+	progress := TaskProgress{Total: len(t.Chapters)}
+	for _, chapter := range t.Chapters {
+		switch chapter.Status {
+		case ChapterDone:
+			progress.Done++
+		case ChapterFailed:
+			progress.Failed++
+		case ChapterRunning:
+			progress.Running++
+		default:
+			progress.Pending++
+		}
+	}
+	progress.Processed = progress.Done + progress.Failed
+	return progress
 }

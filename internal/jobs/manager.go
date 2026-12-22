@@ -10,6 +10,8 @@ import (
 	"sync"
 
 	"legado-tui/internal/config"
+	"legado-tui/internal/netx"
+	"legado-tui/internal/sourceclient"
 	"legado-tui/internal/store"
 )
 
@@ -17,8 +19,10 @@ import (
 // worker takes them in creation order. A single worker keeps chapter
 // concurrency predictable and makes pause/cancel deterministic.
 type Manager struct {
-	store    *store.Store
-	cacheDir string
+	store     *store.Store
+	cacheDir  string
+	sourceDir string
+	limiter   *netx.Limiter
 
 	mu           sync.Mutex
 	settings     config.Settings
@@ -32,9 +36,9 @@ type Manager struct {
 	started      bool
 }
 
-func NewManager(st *store.Store, cacheDir string, settings config.Settings) *Manager {
+func NewManager(st *store.Store, cacheDir, sourceDir string, settings config.Settings, limiter *netx.Limiter) *Manager {
 	return &Manager{
-		store: st, cacheDir: cacheDir, settings: settings,
+		store: st, cacheDir: cacheDir, sourceDir: sourceDir, limiter: limiter, settings: settings,
 		queue: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), desired: map[int64]string{},
 	}
 }
@@ -73,6 +77,7 @@ func (m *Manager) SetSettings(settings config.Settings) {
 	m.mu.Lock()
 	m.settings = settings
 	m.mu.Unlock()
+	sourceclient.ApplyLimiterPolicy(m.limiter, settings)
 }
 
 func (m *Manager) Settings() config.Settings {
@@ -126,6 +131,7 @@ func (m *Manager) Pause(id int64) error {
 	case store.TaskQueued:
 		task.Status = store.TaskPaused
 		task.Error = "已暂停"
+		task.Activity = store.TaskActivity{}
 		resetRunningChapters(task)
 		return m.store.UpdateTask(task)
 	default:
@@ -170,10 +176,13 @@ func (m *Manager) Resume(id int64) error {
 		if task.Chapters[i].Status == store.ChapterFailed || task.Chapters[i].Status == store.ChapterRunning {
 			task.Chapters[i].Status = store.ChapterPending
 			task.Chapters[i].Error = ""
+			task.Chapters[i].ErrorKind = ""
+			task.Chapters[i].Attempts = 0
 		}
 	}
 	task.Status = store.TaskQueued
 	task.Error = ""
+	task.Activity = store.TaskActivity{}
 	if err := m.store.UpdateTask(task); err != nil {
 		return err
 	}
@@ -203,6 +212,7 @@ func (m *Manager) Cancel(id int64) error {
 	}
 	task.Status = store.TaskCanceled
 	task.Error = "已取消，可继续"
+	task.Activity = store.TaskActivity{}
 	resetRunningChapters(task)
 	return m.store.UpdateTask(task)
 }
@@ -257,6 +267,8 @@ func resetRunningChapters(task *store.Task) {
 	for i := range task.Chapters {
 		if task.Chapters[i].Status == store.ChapterRunning {
 			task.Chapters[i].Status = store.ChapterPending
+			task.Chapters[i].Error = ""
+			task.Chapters[i].ErrorKind = ""
 		}
 	}
 }
@@ -289,6 +301,7 @@ func (m *Manager) loop() {
 
 			task.Status = store.TaskRunning
 			task.Error = ""
+			task.Activity = store.TaskActivity{}
 			_ = m.store.UpdateTask(task)
 
 			runErr := m.execute(ctx, task, settings)
@@ -309,9 +322,7 @@ func (m *Manager) loop() {
 				}
 				m.finalizeInterrupted(task, desired)
 			} else if runErr != nil {
-				task.Status = store.TaskFailed
-				task.Error = truncate(runErr.Error(), 600)
-				_ = m.store.UpdateTask(task)
+				_ = markTaskFailed(m.store, task, runErr.Error())
 			}
 			if closed {
 				return
@@ -325,6 +336,7 @@ func (m *Manager) finalizeInterrupted(task *store.Task, desired string) {
 		return
 	}
 	resetRunningChapters(task)
+	task.Activity = store.TaskActivity{}
 	if desired == store.TaskCanceled {
 		task.Status = store.TaskCanceled
 		task.Error = "已取消，可继续"

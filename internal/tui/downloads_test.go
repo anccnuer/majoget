@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"legado-tui/internal/engine"
 	"legado-tui/internal/store"
 )
 
@@ -307,6 +308,97 @@ func TestDownloadsEmptyStateAndShortcutsDoNothing(t *testing.T) {
 	if len(h.opened) != 0 {
 		t.Fatalf("opener called on empty downloads: %v", h.opened)
 	}
+}
+
+func TestTaskDetailShowsRetryInfoAndWarningLabel(t *testing.T) {
+	task := store.Task{
+		Book: engine.Book{Name: "重试书", Author: "作者", SourceName: "源A"},
+		Chapters: []store.TaskChapter{
+			{Index: 0, Title: "第一章", Status: store.ChapterDone},
+			{Index: 1, Title: "第二章", Status: store.ChapterFailed, Error: "服务端错误", Attempts: 3, ErrorKind: "server"},
+			{Index: 2, Title: "第三章", Status: store.ChapterRunning, Error: "第 1/2 次重试等待中（超时）: request timeout"},
+		},
+		Warnings: []string{"已自动切换到书源《源B》继续下载"},
+	}
+	lines := strings.Join(taskDetailLines(task), "\n")
+	assertContains(t, lines, "重试状态: 第 1/2 次重试等待中")
+	assertContains(t, lines, "尝试 3 次")
+	assertContains(t, lines, "类型：服务端错误")
+	assertContains(t, lines, "提示与警告（1）")
+	assertContains(t, lines, "已自动切换到书源《源B》")
+}
+
+func TestTaskProgressAndActivityDisplayStayInSync(t *testing.T) {
+	base := store.Task{
+		Status: store.TaskRunning,
+		Book:   engine.Book{Name: "混合书", Author: "作者", SourceName: "任务源"},
+		Chapters: []store.TaskChapter{
+			{Index: 0, Title: "第一章", Status: store.ChapterDone},
+			{Index: 1, Title: "第二章", Status: store.ChapterFailed, Error: "服务端错误", Attempts: 3, ErrorKind: "server"},
+			{Index: 2, Title: "第三章", Status: store.ChapterRunning},
+		},
+		Activity: store.TaskActivity{Kind: store.ActivityDownloading, ChapterIndex: 2, ChapterTitle: "第三章", Text: "正在下载《第三章》"},
+	}
+	lines := strings.Join(taskDetailLines(base), "\n")
+	assertContains(t, lines, "已处理 2/3 章（完成 1 · 失败 1 · 未完成 1）")
+	assertContains(t, lines, "当前章节: 《第三章》")
+
+	// Explicit activity wins over stale chapter statuses.
+	overridden := base
+	overridden.Activity = store.TaskActivity{Kind: store.ActivityDownloading, ChapterIndex: 0, ChapterTitle: "第一章", Text: "正在下载《第一章》"}
+	if got := taskCurrentChapter(overridden); got != "第一章" {
+		t.Fatalf("activity chapter override = %q, want 第一章", got)
+	}
+
+	retrying := base
+	retrying.Chapters = []store.TaskChapter{
+		{Index: 0, Title: "第一章", Status: store.ChapterDone},
+		{Index: 1, Title: "第二章", Status: store.ChapterRunning, Error: "legacy error"},
+		{Index: 2, Title: "第三章", Status: store.ChapterPending},
+	}
+	retrying.Activity = store.TaskActivity{
+		Kind: store.ActivityRetrying, ChapterIndex: 1, ChapterTitle: "第二章",
+		Text: "第 1/2 次重试等待中（超时）: request timeout",
+	}
+	retryLines := strings.Join(taskDetailLines(retrying), "\n")
+	assertContains(t, retryLines, "已处理 1/3 章（完成 1 · 失败 0 · 未完成 2）")
+	assertContains(t, retryLines, "当前章节: 《第二章》")
+	assertContains(t, retryLines, "重试状态: 第 1/2 次重试等待中（超时）")
+	assertNotContains(t, retryLines, "第三章")
+
+	fallback := base
+	fallback.Chapters = []store.TaskChapter{
+		{Index: 0, Title: "第一章", Status: store.ChapterDone},
+		{Index: 1, Title: "第二章", Status: store.ChapterFailed, Error: "blocked"},
+		{Index: 2, Title: "第三章", Status: store.ChapterPending},
+	}
+	fallback.Activity = store.TaskActivity{Kind: store.ActivityFallback, Text: "正在尝试替代书源《源B》…"}
+	if got := taskCurrentChapter(fallback); got != "" {
+		t.Fatalf("fallback should not show a stale current chapter: %q", got)
+	}
+	fallbackLines := strings.Join(taskDetailLines(fallback), "\n")
+	assertContains(t, fallbackLines, "已处理 2/3 章（完成 1 · 失败 1 · 未完成 1）")
+	assertContains(t, fallbackLines, "当前状态: 正在尝试替代书源《源B》…")
+	assertNotContains(t, fallbackLines, "当前章节:")
+
+	// The downloads page uses the same processed progress and activity text.
+	h := newHarness(t, nil, nil)
+	h.resize(120, 36)
+	task := insertTestTask(t, h, "混合书", store.TaskRunning, func(task *store.Task) {
+		task.Chapters = []store.TaskChapter{
+			{Index: 0, Title: "第一章", Status: store.ChapterDone},
+			{Index: 1, Title: "第二章", Status: store.ChapterFailed, Error: "失败"},
+			{Index: 2, Title: "第三章", Status: store.ChapterRunning},
+		}
+		task.Activity = store.TaskActivity{Kind: store.ActivityDownloading, ChapterIndex: 2, ChapterTitle: "第三章", Text: "正在下载《第三章》"}
+	})
+	h.press("2")
+	h.selectTaskByID(task.ID)
+	plain := h.plainView()
+	assertContains(t, plain, "2/3")
+	assertContains(t, plain, "完成 1 · 失败 1")
+	assertContains(t, plain, "已处理 2/3 章（完成 1 · 失败 1 · 未完成 1）")
+	assertContains(t, plain, "当前《第三章》")
 }
 
 func TestRetryLabelAndExistingOutputPath(t *testing.T) {

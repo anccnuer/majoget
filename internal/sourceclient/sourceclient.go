@@ -18,18 +18,63 @@ type Bundle struct {
 	store   *store.Store
 }
 
-func Open(src *source.BookSource, st *store.Store, settings config.Settings) (*Bundle, error) {
+// NewLimiter builds the process-wide per-host limiter from settings.
+func NewLimiter(settings config.Settings) *netx.Limiter {
+	return netx.NewLimiter(limiterPolicy(settings))
+}
+
+// ApplyLimiterPolicy updates a shared limiter after settings change.
+func ApplyLimiterPolicy(limiter *netx.Limiter, settings config.Settings) {
+	if limiter == nil {
+		return
+	}
+	limiter.SetPolicy(limiterPolicy(settings))
+}
+
+func limiterPolicy(settings config.Settings) netx.LimiterPolicy {
+	policy := netx.LimiterPolicy{
+		MinInterval: time.Duration(settings.RequestIntervalMs) * time.Millisecond,
+		Jitter:      0.25,
+	}
+	if settings.MaxBackoffSec > 0 {
+		policy.MaxCooldown = time.Duration(settings.MaxBackoffSec) * time.Second
+	}
+	return policy
+}
+
+type OpenOptions struct {
+	// DisableDefaultRetries lets a caller (for example the CLI download loop)
+	// own chapter-level retries instead of multiplying request retries.
+	DisableDefaultRetries bool
+}
+
+func Open(src *source.BookSource, st *store.Store, settings config.Settings, limiter *netx.Limiter) (*Bundle, error) {
+	return OpenWithOptions(src, st, settings, limiter, OpenOptions{})
+}
+
+func OpenWithOptions(src *source.BookSource, st *store.Store, settings config.Settings, limiter *netx.Limiter, opts OpenOptions) (*Bundle, error) {
 	state, err := st.GetSourceState(src.BookSourceURL)
 	if err != nil {
 		return nil, err
 	}
 	jar := netx.NewJar()
 	jar.Load(state.Cookies)
+	maxDelay := time.Duration(settings.MaxBackoffSec) * time.Second
+	retries := 0
+	if !opts.DisableDefaultRetries {
+		retries = 2
+	} else {
+		retries = -1
+	}
 	client, err := netx.NewClient(src.BookSourceURL, src.HeaderMap(), jar, netx.Config{
 		Timeout:           time.Duration(settings.HTTPTimeoutSec) * time.Second,
 		Proxy:             settings.Proxy,
 		MaxBytes:          16 << 20,
 		SourceConcurrency: settings.SourceConcurrency,
+		RetryMaxDelay:     maxDelay,
+		DefaultRetries:    retries,
+		RotateUA:          settings.RotateUA,
+		Limiter:           limiter,
 	})
 	if err != nil {
 		return nil, err

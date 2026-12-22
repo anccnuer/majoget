@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"legado-tui/internal/retrypolicy"
 	"legado-tui/internal/store"
 )
 
@@ -70,13 +71,71 @@ func (d *downloadsModel) cycleFilter() {
 }
 
 // taskCurrentChapter returns the title of the chapter currently being fetched.
+// The persisted activity is authoritative for running tasks; older tasks and
+// idle states fall back to deriving it from chapter statuses.
 func taskCurrentChapter(task store.Task) string {
+	if task.Activity.Active() {
+		return strings.TrimSpace(task.Activity.ChapterTitle)
+	}
 	for _, chapter := range task.Chapters {
 		if chapter.Status == store.ChapterRunning {
 			return valueOr(chapter.Title, fmt.Sprintf("#%d", chapter.Index+1))
 		}
 	}
 	return ""
+}
+
+func taskCurrentRetry(task store.Task) string {
+	if task.Activity.Active() {
+		if task.Activity.Kind == store.ActivityRetrying {
+			return task.Activity.Text
+		}
+		return ""
+	}
+	for _, chapter := range task.Chapters {
+		if chapter.Status == store.ChapterRunning && strings.TrimSpace(chapter.Error) != "" {
+			return chapter.Error
+		}
+	}
+	return ""
+}
+
+// taskCurrentStatusText surfaces phases that have no current chapter title
+// (source fallback, exporting, or the brief "chapter failed, moving on" note).
+func taskCurrentStatusText(task store.Task) string {
+	activity := task.Activity
+	if strings.TrimSpace(activity.Text) == "" {
+		return ""
+	}
+	switch activity.Kind {
+	case store.ActivityFallback, store.ActivityExporting:
+		return activity.Text
+	case store.ActivityDownloading:
+		if strings.TrimSpace(activity.ChapterTitle) == "" {
+			return activity.Text
+		}
+	}
+	return ""
+}
+
+func taskProgressDetail(progress store.TaskProgress) string {
+	unfinished := progress.Pending + progress.Running
+	return fmt.Sprintf("已处理 %d/%d 章（完成 %d · 失败 %d · 未完成 %d）",
+		progress.Processed, progress.Total, progress.Done, progress.Failed, unfinished)
+}
+
+func chapterErrorDetails(chapter store.TaskChapter) string {
+	var parts []string
+	if chapter.Attempts > 0 {
+		parts = append(parts, fmt.Sprintf("尝试 %d 次", chapter.Attempts))
+	}
+	if kind := strings.TrimSpace(chapter.ErrorKind); kind != "" {
+		parts = append(parts, "类型："+retrypolicy.Kind(kind).Label())
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "（" + strings.Join(parts, "，") + "）"
 }
 
 func taskElapsed(task store.Task) string {
@@ -406,9 +465,10 @@ func (a *App) updateDownloads(msg tea.KeyMsg) tea.Cmd {
 		if !hasTask || !taskCanDelete(task) {
 			return nil
 		}
+		tp := task.Progress()
 		lines := []string{
 			fmt.Sprintf("将移除任务 #%d：", task.ID),
-			fmt.Sprintf("《%s》（%s，%d/%d 章）", valueOr(task.Book.Name, "未命名"), taskStatusLabel(task.Status), task.DoneCount, task.ChapterCount),
+			fmt.Sprintf("《%s》（%s，已处理 %d/%d 章）", valueOr(task.Book.Name, "未命名"), taskStatusLabel(task.Status), tp.Processed, tp.Total),
 			"",
 			"会删除：任务记录、未成书的章节缓存。",
 			"不会删除：已经导出的 TXT / EPUB，以及书源文件和设置。",
@@ -448,17 +508,24 @@ func existingOutputPath(task store.Task) (string, error) {
 }
 
 func taskDetailLines(task store.Task) []string {
+	tp := task.Progress()
 	lines := []string{
 		"书名: " + valueOr(task.Book.Name, "未命名"),
 		"作者: " + valueOr(task.Book.Author, "未知"),
 		"来源: " + valueOr(task.Book.SourceName, task.SourceURL),
-		fmt.Sprintf("进度: %d / %d 章 · 状态: %s · 格式: %s", task.DoneCount, task.ChapterCount, taskStatusLabel(task.Status), formatLabel(task.Formats)),
+		fmt.Sprintf("进度: %s · 状态: %s · 格式: %s", taskProgressDetail(tp), taskStatusLabel(task.Status), formatLabel(task.Formats)),
 	}
 	if elapsed := taskElapsed(task); elapsed != "" {
 		lines = append(lines, "用时: "+elapsed)
 	}
 	if current := taskCurrentChapter(task); current != "" {
 		lines = append(lines, "当前章节: 《"+current+"》")
+	}
+	if retry := taskCurrentRetry(task); retry != "" {
+		lines = append(lines, "重试状态: "+retry)
+	}
+	if status := taskCurrentStatusText(task); status != "" {
+		lines = append(lines, "当前状态: "+status)
 	}
 	lines = append(lines, "")
 	if task.Error != "" {
@@ -490,16 +557,16 @@ func taskDetailLines(task store.Task) []string {
 				continue
 			}
 			title := valueOr(chapter.Title, fmt.Sprintf("#%d", chapter.Index+1))
-			lines = append(lines, "  - 《"+title+"》: "+chapter.Error)
+			lines = append(lines, "  - 《"+title+"》: "+chapter.Error+chapterErrorDetails(chapter))
 		}
 	} else {
 		lines = append(lines, "失败章节: 无")
 	}
 	lines = append(lines, "")
 	if len(task.Warnings) == 0 {
-		lines = append(lines, "导出警告: 无")
+		lines = append(lines, "提示与警告: 无")
 	} else {
-		lines = append(lines, fmt.Sprintf("导出警告（%d）：", len(task.Warnings)))
+		lines = append(lines, fmt.Sprintf("提示与警告（%d）：", len(task.Warnings)))
 		for _, warning := range task.Warnings {
 			lines = append(lines, "  - "+warning)
 		}
@@ -580,9 +647,14 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 			continue
 		}
 		task := row.task
-		progress := progressBar(task.DoneCount, task.ChapterCount, 10)
-		text := fmt.Sprintf("[%s] %s  %d/%d %s  %s", taskStatusLabel(task.Status), valueOr(task.Book.Name, "未命名"),
-			task.DoneCount, task.ChapterCount, progress, formatLabel(task.Formats))
+		tp := task.Progress()
+		progress := progressBar(tp.Processed, tp.Total, 10)
+		text := fmt.Sprintf("[%s] %s  %d/%d %s", taskStatusLabel(task.Status), valueOr(task.Book.Name, "未命名"),
+			tp.Processed, tp.Total, progress)
+		if tp.Failed > 0 {
+			text += fmt.Sprintf("  完成 %d · 失败 %d", tp.Done, tp.Failed)
+		}
+		text += "  " + formatLabel(task.Formats)
 		a.markHit(0, len(lines), width, hitTarget{kind: hitTask, id: task.ID})
 		lines = append(lines, fillSelected(rowPrefix(i == selectedIdx)+text, i == selectedIdx, width))
 	}
@@ -596,12 +668,19 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 		}
 		return clipLines(lines, width, bodyHeight)
 	}
-	progressLine := fmt.Sprintf("进度 %d/%d 章 · 状态 %s · 格式 %s", task.DoneCount, task.ChapterCount, taskStatusLabel(task.Status), formatLabel(task.Formats))
+	tp := task.Progress()
+	progressLine := fmt.Sprintf("%s · 状态 %s · 格式 %s", taskProgressDetail(tp), taskStatusLabel(task.Status), formatLabel(task.Formats))
 	if elapsed := taskElapsed(task); elapsed != "" {
 		progressLine += " · 用时 " + elapsed
 	}
 	if current := taskCurrentChapter(task); current != "" {
 		progressLine += " · 当前《" + current + "》"
+	}
+	if taskCurrentRetry(task) != "" {
+		progressLine += " · 重试中"
+	}
+	if status := taskCurrentStatusText(task); status != "" {
+		progressLine += " · " + status
 	}
 	detail := []string{
 		fmt.Sprintf("《%s》 — %s · 来源: %s", valueOr(task.Book.Name, "未命名"), valueOr(task.Book.Author, "未知"), valueOr(task.Book.SourceName, task.SourceURL)),
@@ -625,9 +704,9 @@ func (d *downloadsModel) view(a *App, width, bodyHeight int) []string {
 		detail = append(detail, styleDim.Render("输出: 尚未导出"))
 	}
 	if len(task.Warnings) > 0 {
-		detail = append(detail, styleWarn.Render(fmt.Sprintf("导出警告 %d 条: %s", len(task.Warnings), task.Warnings[0])))
+		detail = append(detail, styleWarn.Render(fmt.Sprintf("提示与警告 %d 条: %s", len(task.Warnings), task.Warnings[0])))
 	} else {
-		detail = append(detail, styleDim.Render("导出警告: 无"))
+		detail = append(detail, styleDim.Render("提示与警告: 无"))
 	}
 	if len(detail) > detailsCount {
 		detail = detail[:detailsCount]

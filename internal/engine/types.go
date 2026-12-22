@@ -94,3 +94,10 @@ func stageErr(stage, sourceURL, pageURL string, err error) error {
 var ErrEmptyContent = errors.New("正文为空")
 var ErrEmptyTOC = errors.New("目录为空")
 var ErrEmptySearch = errors.New("没有解析到书籍")
+
+// BookKey normalizes a book's title and author into a stable key used to
+// merge results from different sources and to match books during source
+// fallback.
+func BookKey(name, author string) string {
+	return strings.ToLower(strings.TrimSpace(name)) + "\x00" + strings.ToLower(strings.TrimSpace(author))
+}

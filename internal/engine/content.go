@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"legado-tui/internal/dom"
+	"legado-tui/internal/retrypolicy"
 	"legado-tui/internal/rule"
 )
 
@@ -61,7 +62,7 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 
 	firstFragment, titleOverride, err := s.extractContent(firstResponse.Body, firstRequestedURL, firstFinalURL, firstCtx, chapter.URL)
 	if err != nil {
-		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstResponse.URL, err)
+		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstResponse.URL, s.annotateBodyError(firstResponse.URL, firstResponse.Body, err))
 	}
 	result := Content{
 		Pages: []ContentPage{{HTML: firstFragment, BaseURL: firstFinalURL}},
@@ -147,7 +148,7 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 			s.prepareContentContext(nextCtx, book, chapter, nextResponse.Body, requestedURL, finalURL, nextChapterURL, bookVars, chapterVars)
 			fragment, _, extractErr := s.extractContent(nextResponse.Body, requestedURL, finalURL, nextCtx, chapter.URL)
 			if extractErr != nil {
-				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, finalURL, extractErr)
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, finalURL, s.annotateBodyError(finalURL, nextResponse.Body, extractErr))
 			}
 			result.Pages = append(result.Pages, ContentPage{HTML: fragment, BaseURL: finalURL})
 			visited[canonicalPageURL(nextURL)] = true
@@ -174,7 +175,7 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 			s.prepareContentContext(nextCtx, book, chapter, nextResponse.Body, requestedURL, finalURL, nextChapterURL, bookVars, chapterVars)
 			fragment, _, extractErr := s.extractContent(nextResponse.Body, requestedURL, finalURL, nextCtx, chapter.URL)
 			if extractErr != nil {
-				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, finalURL, extractErr)
+				return Content{}, stageErr(StageContent, s.Source.BookSourceURL, finalURL, s.annotateBodyError(finalURL, nextResponse.Body, extractErr))
 			}
 			result.Pages = append(result.Pages, ContentPage{HTML: fragment, BaseURL: finalURL})
 			visited[canonicalPageURL(nextURL)] = true
@@ -230,7 +231,8 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 		replaceCtx.Src = firstBody
 		replaced, replaceErr := s.Rules.String(contentRule.ReplaceRegex, joined, &replaceCtx)
 		if replaceErr != nil {
-			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstFinalURL, fmt.Errorf("正文替换规则: %w", replaceErr))
+			return Content{}, stageErr(StageContent, s.Source.BookSourceURL, firstFinalURL,
+				retrypolicy.WithKind(retrypolicy.KindPermanent, fmt.Errorf("正文替换规则: %w", replaceErr)))
 		}
 		if strings.TrimSpace(replaced) == "" {
 			// Legado replaces the whole content string; preserve an empty result
@@ -248,7 +250,8 @@ func (s *Session) ChapterContent(ctx context.Context, book Book, chapter Chapter
 	html := result.HTML()
 	if strings.TrimSpace(html) == "" ||
 		(dom.ParagraphText(html, result.URL) == "" && !imgTagPattern.MatchString(html)) {
-		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, result.URL, ErrEmptyContent)
+		return Content{}, stageErr(StageContent, s.Source.BookSourceURL, result.URL,
+			s.annotateEmptyBodyError(result.URL, currentBody, ErrEmptyContent))
 	}
 	return result, nil
 }
@@ -278,16 +281,16 @@ func (s *Session) extractContent(body, baseURL, redirectURL string, rc *rule.Con
 	contentCtx.NoUnescape = true
 	fragment, err := s.Rules.String(contentRule.Content, body, &contentCtx)
 	if err != nil {
-		return "", "", fmt.Errorf("正文规则: %w", err)
+		return "", "", retrypolicy.WithKind(retrypolicy.KindPermanent, fmt.Errorf("正文规则: %w", err))
 	}
 	if strings.TrimSpace(fragment) == "" {
-		return "", "", fmt.Errorf("正文规则未取到内容: %s", redirectURL)
+		return "", "", retrypolicy.WithKind(retrypolicy.KindContent, fmt.Errorf("正文规则未取到内容: %s", redirectURL))
 	}
 	titleOverride := ""
 	if strings.TrimSpace(contentRule.Title) != "" {
 		title, titleErr := s.Rules.String(contentRule.Title, body, &evalCtx)
 		if titleErr != nil {
-			return "", "", fmt.Errorf("正文标题规则: %w", titleErr)
+			return "", "", retrypolicy.WithKind(retrypolicy.KindPermanent, fmt.Errorf("正文标题规则: %w", titleErr))
 		}
 		titleOverride = formatName(title)
 	}

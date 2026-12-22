@@ -17,6 +17,7 @@ import (
 	"legado-tui/internal/engine"
 	"legado-tui/internal/export"
 	"legado-tui/internal/netx"
+	"legado-tui/internal/retrypolicy"
 	"legado-tui/internal/source"
 	"legado-tui/internal/sourceclient"
 	"legado-tui/internal/sourcefetch"
@@ -79,6 +80,7 @@ type env struct {
 	settings config.Settings
 	store    *store.Store
 	catalog  *catalog.Catalog
+	limiter  *netx.Limiter
 }
 
 func openEnv(sourceOverride string) (*env, error) {
@@ -103,7 +105,7 @@ func openEnv(sourceOverride string) (*env, error) {
 		st.Close()
 		return nil, err
 	}
-	return &env{paths: paths, settings: settings, store: st, catalog: cat}, nil
+	return &env{paths: paths, settings: settings, store: st, catalog: cat, limiter: sourceclient.NewLimiter(settings)}, nil
 }
 
 func (e *env) close() { _ = e.store.Close() }
@@ -346,7 +348,7 @@ func runSearch(args []string) int {
 			fmt.Fprintf(os.Stderr, "[跳过] %s 已禁用\n", entry.Source.BookSourceName)
 			continue
 		}
-		bundle, err := sourceclient.Open(entry.Source, e.store, e.settings)
+		bundle, err := sourceclient.Open(entry.Source, e.store, e.settings, e.limiter)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[失败] %s: %v\n", entry.Source.BookSourceName, err)
 			failed++
@@ -426,7 +428,7 @@ func runDownload(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	bundle, err := sourceclient.Open(entry.Source, e.store, e.settings)
+	bundle, err := sourceclient.OpenWithOptions(entry.Source, e.store, e.settings, e.limiter, sourceclient.OpenOptions{DisableDefaultRetries: true})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
 		return 1
@@ -456,6 +458,11 @@ func runDownload(args []string) int {
 
 	var items []export.ChapterText
 	var failures []string
+	chapterBackoff := cliChapterBackoff(e.settings)
+	chapterRetries := e.settings.ChapterRetries
+	if chapterRetries < 0 {
+		chapterRetries = 0
+	}
 	for n, chapter := range selected {
 		if ctx.Err() != nil {
 			fmt.Fprintln(os.Stderr, "已中断")
@@ -463,8 +470,29 @@ func runDownload(args []string) int {
 		}
 		nextURL := nextChapterURL(chapters, chapter.Index)
 		fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", n+1, len(selected), chapter.Title)
-		content, contentErr := bundle.Session.ChapterContent(ctx, book, chapter, nextURL)
-		bundle.Persist()
+		var content engine.Content
+		var contentErr error
+		for attempt := 0; attempt <= chapterRetries; attempt++ {
+			if ctx.Err() != nil {
+				fmt.Fprintln(os.Stderr, "已中断")
+				return 1
+			}
+			content, contentErr = bundle.Session.ChapterContent(ctx, book, chapter, nextURL)
+			bundle.Persist()
+			if contentErr == nil {
+				break
+			}
+			kind := retrypolicy.Classify(contentErr)
+			if !retrypolicy.Retryable(kind) || attempt == chapterRetries {
+				break
+			}
+			delay := chapterBackoff.Delay(attempt, cliRetryAfter(contentErr))
+			fmt.Fprintf(os.Stderr, "  重试 %d/%d（%s），等待 %s…\n", attempt+1, chapterRetries, kind.Label(), delay.Round(time.Millisecond))
+			if sleepErr := retrypolicy.Sleep(ctx, delay); sleepErr != nil {
+				fmt.Fprintln(os.Stderr, "已中断")
+				return 1
+			}
+		}
 		if contentErr != nil {
 			fmt.Fprintf(os.Stderr, "  失败: %v\n", contentErr)
 			failures = append(failures, fmt.Sprintf("《%s》: %v", chapter.Title, contentErr))
@@ -509,6 +537,26 @@ func runDownload(args []string) int {
 		for _, warning := range report.Warnings {
 			fmt.Fprintln(os.Stderr, "警告:", warning)
 		}
+	}
+	return 0
+}
+
+func cliChapterBackoff(settings config.Settings) retrypolicy.Backoff {
+	base := time.Duration(settings.RequestIntervalMs) * time.Millisecond
+	if base <= 0 {
+		base = 300 * time.Millisecond
+	}
+	maxDelay := time.Duration(settings.MaxBackoffSec) * time.Second
+	if maxDelay <= 0 {
+		maxDelay = 30 * time.Second
+	}
+	return retrypolicy.Backoff{Base: base, Max: maxDelay, Jitter: 0.25}
+}
+
+func cliRetryAfter(err error) time.Duration {
+	var httpErr *netx.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.RetryAfter
 	}
 	return 0
 }

@@ -395,7 +395,8 @@ func (s *Session) executeSpec(requestCtx context.Context, rc *rule.Context, spec
 	}
 	response, err := s.Client.Fetch(requestCtx, netx.Request{
 		URL: spec.URL, Method: spec.Method, Body: spec.Body, Headers: spec.Headers,
-		Charset: spec.Charset, Retry: spec.Retry, Timeout: spec.Timeout, FollowRedirects: spec.FollowRedirects,
+		Charset: spec.Charset, Retry: spec.Retry, RetryExplicit: spec.RetryExplicit,
+		Timeout: spec.Timeout, FollowRedirects: spec.FollowRedirects,
 	})
 	if err != nil {
 		return nil, err
@@ -452,7 +453,7 @@ func (s *Session) FetchAsset(requestCtx context.Context, rawURL, referer string)
 		headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 	}
 	return s.Client.FetchBinary(requestCtx, netx.Request{
-		URL: rawURL, Method: "GET", Headers: headers, Retry: 1,
+		URL: rawURL, Method: "GET", Headers: headers, Retry: 1, RetryExplicit: true,
 	})
 }
 

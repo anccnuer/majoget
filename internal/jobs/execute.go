@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"legado-tui/internal/engine"
 	"legado-tui/internal/export"
 	"legado-tui/internal/netx"
+	"legado-tui/internal/retrypolicy"
 	"legado-tui/internal/rule"
 	"legado-tui/internal/source"
 	"legado-tui/internal/store"
@@ -53,9 +55,210 @@ func readCachedContent(path string) (engine.Content, error) {
 }
 
 func failTask(st *store.Store, task *store.Task, message string) {
+	_ = markTaskFailed(st, task, message)
+}
+
+// markTaskFailed centralizes failed-task finalization so a worker error can
+// never leave a stale running chapter or activity behind.
+func markTaskFailed(st *store.Store, task *store.Task, message string) error {
 	task.Status = store.TaskFailed
 	task.Error = truncate(message, 800)
-	_ = st.UpdateTask(task)
+	task.Activity = store.TaskActivity{}
+	resetRunningChapters(task)
+	return st.UpdateTask(task)
+}
+
+func chapterDisplayTitle(chapter *store.TaskChapter) string {
+	if chapter == nil {
+		return ""
+	}
+	if strings.TrimSpace(chapter.Title) != "" {
+		return chapter.Title
+	}
+	return fmt.Sprintf("#%d", chapter.Index+1)
+}
+
+func setChapterActivity(task *store.Task, kind string, chapter *store.TaskChapter, text string) {
+	activity := store.TaskActivity{Kind: kind, Text: text}
+	if chapter != nil {
+		activity.ChapterIndex = chapter.Index
+		activity.ChapterTitle = chapterDisplayTitle(chapter)
+	}
+	task.Activity = activity
+}
+
+func setStatusActivity(task *store.Task, kind, text string) {
+	task.Activity = store.TaskActivity{Kind: kind, Text: text}
+}
+
+type sourceRuntime struct {
+	client  *netx.Client
+	session *engine.Session
+	persist func()
+}
+
+func (rt *sourceRuntime) close() {
+	if rt != nil && rt.client != nil {
+		rt.client.Close()
+	}
+}
+
+func (m *Manager) openSourceRuntime(src *source.BookSource, settings config.Settings) (*sourceRuntime, error) {
+	state, err := m.store.GetSourceState(src.BookSourceURL)
+	if err != nil {
+		return nil, err
+	}
+	jar := netx.NewJar()
+	jar.Load(state.Cookies)
+	maxBackoff := time.Duration(settings.MaxBackoffSec) * time.Second
+	client, err := netx.NewClient(src.BookSourceURL, src.HeaderMap(), jar, netx.Config{
+		Timeout: time.Duration(settings.HTTPTimeoutSec) * time.Second, Proxy: settings.Proxy,
+		MaxBytes: 16 << 20, SourceConcurrency: settings.SourceConcurrency,
+		RetryMaxDelay: maxBackoff, RotateUA: settings.RotateUA, Limiter: m.limiter,
+		// Download jobs own retries per chapter so request-level and chapter-level
+		// retries do not multiply; explicit source `retry` options still apply.
+		DefaultRetries: -1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	session := engine.NewSession(src, client, rule.New())
+	session.SetVariable(state.Variable)
+	session.SetSourceKV(state.SourceKV)
+	rt := &sourceRuntime{client: client, session: session}
+	rt.persist = func() {
+		_ = m.store.SaveCookies(src.BookSourceURL, client.Jar().Records())
+		_ = m.store.SaveVariable(src.BookSourceURL, session.Variable())
+		_ = m.store.SaveSourceKV(src.BookSourceURL, session.SourceKV())
+	}
+	return rt, nil
+}
+
+func (m *Manager) chapterBackoff(settings config.Settings) retrypolicy.Backoff {
+	base := time.Duration(settings.RequestIntervalMs) * time.Millisecond
+	if base <= 0 {
+		base = 300 * time.Millisecond
+	}
+	maxDelay := time.Duration(settings.MaxBackoffSec) * time.Second
+	if maxDelay <= 0 {
+		maxDelay = 30 * time.Second
+	}
+	return retrypolicy.Backoff{Base: base, Max: maxDelay, Jitter: 0.25}
+}
+
+func retryAfterFromError(err error) time.Duration {
+	var httpErr *netx.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.RetryAfter
+	}
+	return 0
+}
+
+// downloadChapters downloads pending/failed chapters sequentially. Completed
+// chapters with valid cache files are skipped; corrupt cache files are removed
+// and fetched again. Retryable failures are retried within the task using
+// bounded exponential backoff; permanent/local failures fail immediately.
+func (m *Manager) downloadChapters(ctx context.Context, task *store.Task, rt *sourceRuntime, settings config.Settings) error {
+	if rt == nil || rt.session == nil {
+		return errors.New("下载会话未初始化")
+	}
+	backoff := m.chapterBackoff(settings)
+	maxRetries := settings.ChapterRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	attempts := maxRetries + 1
+	for i := range task.Chapters {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chapter := &task.Chapters[i]
+		cachePath := m.chapterCachePath(task.ID, chapter.Index)
+		chapter.CacheFile = cachePath
+		if chapter.Status == store.ChapterDone {
+			if _, err := readCachedContent(cachePath); err == nil {
+				continue
+			}
+			// Self-heal a missing or corrupted cache file instead of failing
+			// export repeatedly on a stale "done" chapter.
+			_ = os.Remove(cachePath)
+			chapter.Status = store.ChapterPending
+			chapter.Error = ""
+			chapter.ErrorKind = ""
+			chapter.Attempts = 0
+		}
+		if chapter.Status == store.ChapterFailed || chapter.Status == store.ChapterRunning {
+			chapter.Status = store.ChapterPending
+			chapter.Error = ""
+			chapter.ErrorKind = ""
+		}
+		for attempt := 0; attempt < attempts; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			chapter.Status = store.ChapterRunning
+			chapter.Error = ""
+			chapter.Attempts = attempt + 1
+			setChapterActivity(task, store.ActivityDownloading, chapter, fmt.Sprintf("正在下载《%s》", chapterDisplayTitle(chapter)))
+			if err := m.store.UpdateTask(task); err != nil {
+				return fmt.Errorf("更新章节状态失败: %w", err)
+			}
+			content, contentErr := rt.session.ChapterContent(ctx, task.Book, engine.Chapter{
+				Index: chapter.Index, Title: chapter.Title, URL: chapter.URL,
+			}, chapter.NextURL)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if contentErr == nil {
+				if writeErr := writeCachedContent(cachePath, content); writeErr != nil {
+					localErr := retrypolicy.WithKind(retrypolicy.KindLocal, fmt.Errorf("保存章节缓存失败: %w", writeErr))
+					chapter.Status = store.ChapterFailed
+					chapter.Error = truncate(localErr.Error(), 600)
+					chapter.ErrorKind = string(retrypolicy.KindLocal)
+					setStatusActivity(task, store.ActivityDownloading, fmt.Sprintf("《%s》缓存保存失败，已跳过", chapterDisplayTitle(chapter)))
+					if err := m.store.UpdateTask(task); err != nil {
+						return fmt.Errorf("保存章节失败状态失败: %w", err)
+					}
+					rt.persist()
+					break
+				}
+				chapter.Status = store.ChapterDone
+				chapter.Error = ""
+				chapter.ErrorKind = ""
+				if err := m.store.UpdateTask(task); err != nil {
+					return fmt.Errorf("保存章节完成状态失败: %w", err)
+				}
+				rt.persist()
+				break
+			}
+			kind := retrypolicy.Classify(contentErr)
+			chapter.ErrorKind = string(kind)
+			if !retrypolicy.Retryable(kind) || attempt == attempts-1 {
+				chapter.Status = store.ChapterFailed
+				chapter.Error = truncate(contentErr.Error(), 600)
+				setStatusActivity(task, store.ActivityDownloading, fmt.Sprintf("《%s》下载失败，已跳过", chapterDisplayTitle(chapter)))
+				if err := m.store.UpdateTask(task); err != nil {
+					return fmt.Errorf("保存章节失败状态失败: %w", err)
+				}
+				rt.persist()
+				break
+			}
+			delay := backoff.Delay(attempt, retryAfterFromError(contentErr))
+			chapter.Status = store.ChapterRunning
+			retryMessage := fmt.Sprintf("第 %d/%d 次重试等待中（%s）: %s",
+				attempt+1, maxRetries, kind.Label(), contentErr.Error())
+			chapter.Error = truncate(retryMessage, 600)
+			setChapterActivity(task, store.ActivityRetrying, chapter, truncate(retryMessage, 600))
+			if err := m.store.UpdateTask(task); err != nil {
+				return fmt.Errorf("保存重试状态失败: %w", err)
+			}
+			rt.persist()
+			if err := retrypolicy.Sleep(ctx, delay); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // execute downloads missing chapters, writes caches, and exports the requested
@@ -74,85 +277,68 @@ func (m *Manager) execute(ctx context.Context, task *store.Task, settings config
 		failTask(m.store, task, "书源不受支持: "+strings.Join(capability.Reasons, "；"))
 		return nil
 	}
-	state, err := m.store.GetSourceState(task.SourceURL)
-	if err != nil {
-		failTask(m.store, task, "读取书源状态失败: "+err.Error())
-		return nil
-	}
-	jar := netx.NewJar()
-	jar.Load(state.Cookies)
-	client, err := netx.NewClient(src.BookSourceURL, src.HeaderMap(), jar, netx.Config{
-		Timeout: time.Duration(settings.HTTPTimeoutSec) * time.Second, Proxy: settings.Proxy,
-		MaxBytes: 16 << 20, SourceConcurrency: settings.SourceConcurrency,
-	})
+	rt, err := m.openSourceRuntime(&src, settings)
 	if err != nil {
 		failTask(m.store, task, "初始化网络客户端失败: "+err.Error())
 		return nil
 	}
-	defer client.Close()
-	session := engine.NewSession(&src, client, rule.New())
-	session.SetVariable(state.Variable)
-	session.SetSourceKV(state.SourceKV)
-	persist := func() {
-		_ = m.store.SaveCookies(task.SourceURL, client.Jar().Records())
-		_ = m.store.SaveVariable(task.SourceURL, session.Variable())
-		_ = m.store.SaveSourceKV(task.SourceURL, session.SourceKV())
-	}
-	defer persist()
+	defer func() {
+		if rt != nil {
+			rt.persist()
+			rt.close()
+		}
+	}()
 
-	for i := range task.Chapters {
+	for {
+		if err := m.downloadChapters(ctx, task, rt, settings); err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		chapter := &task.Chapters[i]
-		cachePath := m.chapterCachePath(task.ID, chapter.Index)
-		chapter.CacheFile = cachePath
-		if chapter.Status == store.ChapterDone {
-			if _, statErr := os.Stat(cachePath); statErr == nil {
-				continue
-			}
-			chapter.Status = store.ChapterPending
-			chapter.Error = ""
+		if task.AllChaptersDone() {
+			break
 		}
-		if chapter.Status == store.ChapterFailed || chapter.Status == store.ChapterRunning {
-			chapter.Status = store.ChapterPending
-			chapter.Error = ""
+		if !m.shouldTrySourceFallback(task, settings) {
+			break
 		}
-		chapter.Status = store.ChapterRunning
-		chapter.Error = ""
-		_ = m.store.UpdateTask(task)
-
-		content, contentErr := session.ChapterContent(ctx, task.Book, engine.Chapter{
-			Index: chapter.Index, Title: chapter.Title, URL: chapter.URL,
-		}, chapter.NextURL)
-		if err := ctx.Err(); err != nil {
+		setStatusActivity(task, store.ActivityFallback, "正在搜索可用的替代书源…")
+		if err := m.store.UpdateTask(task); err != nil {
+			return fmt.Errorf("保存换源状态失败: %w", err)
+		}
+		old := rt
+		old.persist()
+		old.close()
+		rt = nil
+		newRT, switched, err := m.switchToAlternativeSource(ctx, task, settings)
+		if err != nil {
 			return err
 		}
-		if contentErr != nil {
-			chapter.Status = store.ChapterFailed
-			chapter.Error = truncate(contentErr.Error(), 600)
-			_ = m.store.UpdateTask(task)
-			persist()
-			continue
+		if !switched {
+			break
 		}
-		if err := writeCachedContent(cachePath, content); err != nil {
-			chapter.Status = store.ChapterFailed
-			chapter.Error = truncate("保存章节缓存失败: "+err.Error(), 600)
-			_ = m.store.UpdateTask(task)
-			continue
-		}
-		chapter.Status = store.ChapterDone
-		chapter.Error = ""
-		_ = m.store.UpdateTask(task)
-		persist()
+		rt = newRT
 	}
-
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !task.AllChaptersDone() {
-		failTask(m.store, task, fmt.Sprintf("%d 章下载失败，可重试失败章节", task.FailedChapters()))
+		summary := fmt.Sprintf("%d 章下载失败，可重试失败章节", task.FailedChapters())
+		if switches := switchesUsed(task); switches > 0 {
+			summary += fmt.Sprintf("（已自动尝试 %d 个替代书源）", switches)
+		}
+		failTask(m.store, task, summary)
 		return nil
+	}
+	if rt == nil {
+		return errors.New("下载会话意外丢失")
+	}
+	return m.exportTask(ctx, task, settings, rt.session)
+}
+
+func (m *Manager) exportTask(ctx context.Context, task *store.Task, settings config.Settings, session *engine.Session) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !task.Formats.Any() {
 		failTask(m.store, task, "没有选择导出格式")
@@ -163,10 +349,17 @@ func (m *Manager) execute(ctx context.Context, task *store.Task, settings config
 		failTask(m.store, task, "读取章节缓存失败: "+err.Error())
 		return nil
 	}
+	setStatusActivity(task, store.ActivityExporting, "正在导出 TXT/EPUB…")
+	if err := m.store.UpdateTask(task); err != nil {
+		return fmt.Errorf("保存导出状态失败: %w", err)
+	}
 
 	exportOptions := resolveExportOptions(task, settings)
 	var exportErrors []string
 	var warnings []string
+	if task.Warnings != nil {
+		warnings = append(warnings, task.Warnings...)
+	}
 	task.Warnings = nil
 	if task.Formats.TXT {
 		task.OutputTXT = ""
@@ -203,7 +396,6 @@ func (m *Manager) execute(ctx context.Context, task *store.Task, settings config
 			warnings = append(warnings, report.Warnings...)
 		}
 	}
-	persist()
 	if len(exportErrors) > 0 {
 		task.Warnings = warnings
 		failTask(m.store, task, strings.Join(exportErrors, "；"))
@@ -212,7 +404,10 @@ func (m *Manager) execute(ctx context.Context, task *store.Task, settings config
 	task.Warnings = warnings
 	task.Status = store.TaskDone
 	task.Error = ""
-	_ = m.store.UpdateTask(task)
+	task.Activity = store.TaskActivity{}
+	if err := m.store.UpdateTask(task); err != nil {
+		return fmt.Errorf("保存完成状态失败: %w", err)
+	}
 	return nil
 }
 

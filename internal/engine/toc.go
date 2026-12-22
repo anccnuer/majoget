@@ -102,7 +102,7 @@ func (s *Session) TOC(ctx context.Context, book *Book, prefetchedBody, prefetche
 		pageCtx.Book = s.bookObjectMap(*book, bookVars)
 		pageChapters, parseErr := s.parseTOCPage(ctx, tocRule, listRule, body, pageCtx, book, bookVars)
 		if parseErr != nil {
-			return nil, parseErr
+			return nil, s.annotateBodyError(finalURL, body, parseErr)
 		}
 		chapters = append(chapters, pageChapters...)
 		pageCount++
@@ -111,7 +111,7 @@ func (s *Session) TOC(ctx context.Context, book *Book, prefetchedBody, prefetche
 		}
 		values, nextErr := s.Rules.Strings(tocRule.NextTOCURL, body, pageCtx)
 		if nextErr != nil {
-			return nil, fmt.Errorf("下一页目录规则: %w", nextErr)
+			return nil, s.annotateBodyError(finalURL, body, fmt.Errorf("下一页目录规则: %w", nextErr))
 		}
 		base := pageCtx.Redirect
 		if base == "" {
@@ -198,7 +198,8 @@ func (s *Session) TOC(ctx context.Context, book *Book, prefetchedBody, prefetche
 	}
 
 	if len(chapters) == 0 {
-		return nil, stageErr(StageTOC, s.Source.BookSourceURL, firstFinalURL, ErrEmptyTOC)
+		return nil, stageErr(StageTOC, s.Source.BookSourceURL, firstFinalURL,
+			s.annotateEmptyBodyError(firstFinalURL, firstBody, ErrEmptyTOC))
 	}
 
 	if reverse {
@@ -239,7 +240,8 @@ func (s *Session) TOC(ctx context.Context, book *Book, prefetchedBody, prefetche
 		}
 	}
 	if contentChapters == 0 {
-		return nil, stageErr(StageTOC, s.Source.BookSourceURL, firstFinalURL, ErrEmptyTOC)
+		return nil, stageErr(StageTOC, s.Source.BookSourceURL, firstFinalURL,
+			s.annotateEmptyBodyError(firstFinalURL, firstBody, ErrEmptyTOC))
 	}
 	book.Variable = encodeVars(bookVars)
 	s.rememberBookVars(*book, bookVars)
